@@ -162,52 +162,13 @@ export async function saveCorrection(userId: string, date: string, time: string 
     .from("checkin_overrides" as never)
     .upsert({ user_id: userId, punch_date: date, checkin_at, note: note?.trim() || null, status } as never, { onConflict: "user_id,punch_date" });
   if (error) throw new Error(error.message);
-  await syncLeave(userId, date, status);
-}
-
-/**
- * The admin's Check-ins decision also counts in Leaves (and so in the leave
- * balance and payout deduction): Absent / Half day / Late are saved there as
- * source "checkin"; any other decision removes that entry. A leave the admin
- * entered by hand in Leaves is never touched. Only explicit admin decisions
- * get here — machine punches alone never change attendance.
- */
-const LEAVE_STATUSES: Partial<Record<Decision, "absent" | "half_day" | "late">> = { absent: "absent", half_day: "half_day", late: "late" };
-async function syncLeave(userId: string, date: string, status: Decision | null) {
-  const { data: existing, error } = await supabase
-    .from("attendance_records")
-    .select("id, source")
-    .eq("user_id", userId)
-    .eq("record_date", date)
-    .maybeSingle();
-  if (error) throw new Error(error.message);
-  if (existing && existing.source !== "checkin") return; // entered by hand in Leaves: leave it alone
-  const leave = status ? LEAVE_STATUSES[status] : undefined;
-  if (leave) {
-    const { error: e } = await supabase.from("attendance_records").upsert(
-      {
-        user_id: userId,
-        record_date: date,
-        status: leave,
-        is_deductible: leave !== "late", // lates count via the 3-lates rule
-        notes: "From Check-ins",
-        source: "checkin",
-        updated_at: new Date().toISOString(),
-      },
-      { onConflict: "user_id,record_date" },
-    );
-    if (e) throw new Error(e.message);
-  } else if (existing) {
-    const { error: e } = await supabase.from("attendance_records").delete().eq("id", existing.id);
-    if (e) throw new Error(e.message);
-  }
+  // Leaves follows this decision automatically (database trigger sync_checkin_leave).
 }
 
 /** Remove an admin correction so the device's first punch is used again. */
 export async function resetCorrection(userId: string, date: string) {
   const { error } = await supabase.from("checkin_overrides" as never).delete().eq("user_id", userId).eq("punch_date", date);
   if (error) throw new Error(error.message);
-  await syncLeave(userId, date, null);
 }
 
 /** Leave/absence recorded in Leaves (attendance_records) per user and date. */
