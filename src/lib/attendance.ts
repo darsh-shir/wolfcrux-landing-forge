@@ -16,7 +16,7 @@ export interface AttendanceRecord {
   status: AttendanceStatus;
   is_deductible: boolean;
   notes: string | null;
-  source?: "manual" | "trading" | "biometric";
+  source?: "manual" | "trading" | "biometric" | "checkin";
 }
 
 export interface TradeAttendanceRow {
@@ -41,7 +41,7 @@ const normalise = (status: string | null | undefined, lateRemark: boolean): Atte
 export function mergeAttendance(stored: any[], tradeRows: TradeAttendanceRow[]): AttendanceRecord[] {
   const records: AttendanceRecord[] = stored.map((r: any) => ({
     ...r,
-    source: r.source === "biometric" ? "biometric" : "manual",
+    source: r.source === "biometric" ? "biometric" : r.source === "checkin" ? "checkin" : "manual",
   }));
   const seen = new Set(records.map((r) => `${r.user_id}|${r.record_date}`));
 

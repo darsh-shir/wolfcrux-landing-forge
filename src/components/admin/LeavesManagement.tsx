@@ -42,7 +42,7 @@ interface AttendanceRecord {
   status: "present" | "absent" | "half_day" | "late";
   is_deductible: boolean;
   notes: string | null;
-  source?: "manual" | "trading" | "biometric";
+  source?: "manual" | "trading" | "biometric" | "checkin";
 }
 
 interface MonthlySummary {
@@ -580,6 +580,7 @@ const LeavesManagement = ({ users }: LeavesManagementProps) => {
                           {getUserName(record.user_id)}
                             {record.source === "trading" && <Badge variant="outline" className="ml-2 text-xs">Auto</Badge>}
                             {record.source === "biometric" && <Badge variant="secondary" className="ml-2 text-xs">Biometric</Badge>}
+                            {record.source === "checkin" && <Badge variant="secondary" className="ml-2 text-xs" title="From your decision on the Check-ins page">Check-ins</Badge>}
                         </TableCell>
                         <TableCell>{getStatusBadge(record.status)}</TableCell>
                         <TableCell className="text-muted-foreground">{record.notes || "—"}</TableCell>
