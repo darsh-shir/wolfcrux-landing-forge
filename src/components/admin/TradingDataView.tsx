@@ -6,6 +6,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { supabase } from "@/integrations/supabase/client";
+import { isClosedAccount } from "@/lib/employees";
 import { useToast } from "@/hooks/use-toast";
 import { Trash2, User, Building2 } from "lucide-react";
 import { format, startOfMonth, endOfMonth, startOfQuarter, endOfQuarter, startOfYear, endOfYear, parseISO } from "date-fns";
@@ -115,6 +116,36 @@ const TradingDataView = ({ users, accounts, tradingData, onRefresh, filterByTrad
       return grouped;
     }
   }, [filteredData, viewMode]);
+
+  // Move one entry to another trading account (same day, same P&L).
+  const handleAccountChange = async (trade: TradingData, accountId: string) => {
+    if (!accountId || accountId === trade.account_id) return;
+    const sameDay = tradingData.filter(
+      (t) => t.id !== trade.id && t.trade_date === trade.trade_date && t.account_id === accountId,
+    );
+    const mine = sameDay.find((t) => t.user_id === trade.user_id);
+    if (mine) {
+      toast({
+        title: "Not changed",
+        description: `${getUserName(trade.user_id)} already has an entry on this account for ${trade.trade_date}.`,
+        variant: "destructive",
+      });
+      return;
+    }
+    const acc = getAccountInfo(accountId);
+    const accLabel = acc.number ? `${acc.name} (${acc.number})` : acc.name;
+    if (sameDay.length > 0) {
+      const names = [...new Set(sameDay.map((t) => getUserName(t.user_id)))].join(", ");
+      if (!window.confirm(`${accLabel} already has an entry for ${names} on ${trade.trade_date}. Its P&L would be counted twice. Change anyway?`)) return;
+    }
+    const { error } = await supabase.from("trading_data").update({ account_id: accountId }).eq("id", trade.id);
+    if (error) {
+      toast({ title: "Error", description: error.message, variant: "destructive" });
+    } else {
+      toast({ title: "Account changed", description: `${format(parseISO(trade.trade_date), "MMM d, yyyy")} now on ${accLabel}` });
+      onRefresh();
+    }
+  };
 
   const handleDelete = async (id: string) => {
     const { error } = await supabase.from("trading_data").delete().eq("id", id);
@@ -263,7 +294,7 @@ const TradingDataView = ({ users, accounts, tradingData, onRefresh, filterByTrad
                     <TableHeader>
                       <TableRow>
                         <TableHead>Date</TableHead>
-                        {viewMode === "person" && <TableHead>Account</TableHead>}
+                        <TableHead>Account</TableHead>
                         {viewMode === "account" && <TableHead>Trader</TableHead>}
                         <TableHead className="text-right">P&L</TableHead>
                         <TableHead className="text-right">Shares</TableHead>
@@ -277,11 +308,20 @@ const TradingDataView = ({ users, accounts, tradingData, onRefresh, filterByTrad
                           <TableCell>
                             {format(parseISO(trade.trade_date), "MMM d, yyyy")}
                           </TableCell>
-                          {viewMode === "person" && (
-                            <TableCell>
-                              {getAccountInfo(trade.account_id).number || getAccountInfo(trade.account_id).name}
-                            </TableCell>
-                          )}
+                          <TableCell>
+                            <Select value={trade.account_id} onValueChange={(v) => void handleAccountChange(trade, v)}>
+                              <SelectTrigger className="h-8 w-48" aria-label="Trading account">
+                                <SelectValue placeholder="Select account" />
+                              </SelectTrigger>
+                              <SelectContent>
+                                {accounts.filter((acc) => acc.id === trade.account_id || !isClosedAccount(acc)).map((acc) => (
+                                  <SelectItem key={acc.id} value={acc.id}>
+                                    {acc.account_name} {acc.account_number ? `(${acc.account_number})` : ""}
+                                  </SelectItem>
+                                ))}
+                              </SelectContent>
+                            </Select>
+                          </TableCell>
                           {viewMode === "account" && (
                             <TableCell>{getUserName(trade.user_id)}</TableCell>
                           )}
