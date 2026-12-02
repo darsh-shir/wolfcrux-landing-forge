@@ -355,11 +355,12 @@ const BiometricAttendance = () => {
           <CardDescription>Device punches are saved for review only. They never create or change attendance records.</CardDescription></CardHeader>
         <CardContent className="overflow-x-auto">
           <Table>
-            <TableHeader><TableRow><TableHead>Punch time (IST)</TableHead><TableHead>Employee</TableHead><TableHead>PIN</TableHead><TableHead>In / Out</TableHead><TableHead>Verification</TableHead><TableHead>Device</TableHead></TableRow></TableHeader>
+            <TableHeader><TableRow><TableHead>Machine time</TableHead><TableHead>Received by website</TableHead><TableHead>Employee</TableHead><TableHead>PIN</TableHead><TableHead>In / Out</TableHead><TableHead>Verification</TableHead><TableHead>Device</TableHead></TableRow></TableHeader>
             <TableBody>
-              {punches.length === 0 ? <TableRow><TableCell colSpan={6} className="text-center text-muted-foreground">No punches received yet</TableCell></TableRow> : punches.slice(0, 50).map((p) => (
+              {punches.length === 0 ? <TableRow><TableCell colSpan={7} className="text-center text-muted-foreground">No punches received yet</TableCell></TableRow> : punches.slice(0, 50).map((p) => (
                 <TableRow key={p.id}>
                   <TableCell className="text-xs whitespace-nowrap">{fmt(p.punch_timestamp)}</TableCell>
+                  <TableCell className="text-xs whitespace-nowrap">{fmt(p.received_at)}</TableCell>
                   <TableCell>{p.employee_id ? nameOf.get(p.employee_id) ?? "Mapped employee" : <Badge variant="outline">Unknown PIN</Badge>}</TableCell>
                   <TableCell className="font-mono text-xs">{p.biometric_pin}</TableCell>
                   <TableCell>{p.in_out_status ?? "—"}</TableCell>

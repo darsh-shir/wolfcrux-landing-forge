@@ -12,9 +12,9 @@ import { ChevronLeft, ChevronRight, Clock, Download, Fingerprint, Inbox, Loader2
 import { Badge } from "@/components/ui/badge";
 import { isExEmployee } from "@/lib/employees";
 import {
-  type CheckinDay, type CheckinRequest, type DayStatus, type Decision, type Shift, decideRequest, deleteShift, loadRequests,
+  type CheckinDay, type CheckinRequest, type ClockFix, type DayStatus, type Decision, type Shift, decideRequest, deleteShift, loadRequests,
   istTime, loadCheckins, loadHolidays, loadLeaves, loadShifts, monthDates, needsReview, resetCorrection, saveCorrection, saveShift,
-  setUsesBiometric, shiftFor, shiftLabel, statusFor, todayIST,
+  loadClockFix, measureClockGap, saveClockFix, setUsesBiometric, shiftFor, shiftLabel, statusFor, todayIST,
 } from "@/lib/checkins";
 
 interface Person {
@@ -75,6 +75,12 @@ const CheckIns = ({ users }: { users: Person[] }) => {
   const [usesFp, setUsesFp] = useState<Record<string, boolean>>({});
   const [peopleOpen, setPeopleOpen] = useState(false);
   const [rulesOpen, setRulesOpen] = useState(false);
+  // Machine clock fix (the machine's clock is behind and can't be changed on the device).
+  const [clockFix, setClockFix] = useState<ClockFix | null>(null);
+  const [clockOpen, setClockOpen] = useState(false);
+  const [clockForm, setClockForm] = useState({ enabled: true, from: today, minutes: "30" });
+  const [clockGap, setClockGap] = useState<{ minutes: number; punches: number } | null>(null);
+  const [clockSaving, setClockSaving] = useState(false);
   const [rules, setRules] = useState({ from: today, start: "", grace: "0", halfDay: "120", checkout: "240", notes: "" });
   const [edit, setEdit] = useState<{ person: Person; date: string; day?: CheckinDay; status: DayStatus } | null>(null);
   const [editStatus, setEditStatus] = useState<Decision>("ontime");
@@ -95,10 +101,12 @@ const CheckIns = ({ users }: { users: Person[] }) => {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const [d, s, h, l, rq] = await Promise.all([
+      const [d, s, h, l, rq, cf] = await Promise.all([
         loadCheckins(range.from, range.to), loadShifts(), loadHolidays(range.from, range.to), loadLeaves(range.from, range.to),
         loadRequests({ pendingOnly: true }).catch(() => [] as CheckinRequest[]),
+        loadClockFix(),
       ]);
+      setClockFix(cf);
       setRequests(rq);
       setDays(d);
       setShifts(s);
@@ -381,6 +389,26 @@ const CheckIns = ({ users }: { users: Person[] }) => {
             <Button variant="outline" size="sm" className="h-8 gap-1.5" onClick={openRules}>
               <Clock className="h-4 w-4" /> Shift rules
             </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-8 gap-1.5"
+              onClick={() => {
+                setClockForm({
+                  enabled: clockFix?.enabled ?? true,
+                  from: clockFix?.from_date ?? today,
+                  minutes: String(clockFix?.machine_behind_minutes ?? 30),
+                });
+                setClockGap(null);
+                void measureClockGap().then(setClockGap);
+                setClockOpen(true);
+              }}
+            >
+              <Clock className="h-4 w-4" /> Machine clock
+              <Badge variant={clockFix?.enabled ? "secondary" : "outline"} className="ml-0.5 h-5 px-1.5">
+                {clockFix?.enabled ? "Fix on" : "Off"}
+              </Badge>
+            </Button>
             <Button variant="outline" size="sm" className="h-8 gap-1.5" onClick={() => setPeopleOpen(true)}>
               <Users className="h-4 w-4" /> Who uses fingerprint
             </Button>
@@ -579,6 +607,8 @@ const CheckIns = ({ users }: { users: Person[] }) => {
                 <DialogTitle>{edit.person.full_name}</DialogTitle>
                 <DialogDescription>
                   {pretty(edit.date)} · first punch {istTime(edit.day?.device_checkin ?? null)}
+                  {edit.day?.machine_checkin && istTime(edit.day.machine_checkin) !== istTime(edit.day.device_checkin) &&
+                    ` (machine clock showed ${istTime(edit.day.machine_checkin)})`}
                   {edit.status.kind === "missed" && " (looks like a check-out)"}
                 </DialogDescription>
               </DialogHeader>
@@ -719,6 +749,84 @@ const CheckIns = ({ users }: { users: Person[] }) => {
               </li>
             ))}
           </ul>
+        </DialogContent>
+      </Dialog>
+
+      {/* Machine clock fix */}
+      <Dialog open={clockOpen} onOpenChange={setClockOpen}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Machine clock</DialogTitle>
+            <DialogDescription>
+              The fingerprint machine's clock is behind India time and can't be changed on the machine. With the fix on,
+              check-in times use the time the website received the punch (it arrives within seconds). If the machine was
+              offline and sent a punch later, its own time plus the gap below is used. The machine's raw punches are never changed.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-4">
+            <div className="flex items-center justify-between rounded-md border p-3">
+              <div>
+                <p className="text-sm font-medium">Use website time</p>
+                <p className="text-xs text-muted-foreground">Turn off when the machine's clock is right again.</p>
+              </div>
+              <Switch
+                checked={clockForm.enabled}
+                onCheckedChange={(v) => setClockForm((f) => ({ ...f, enabled: v }))}
+                aria-label="Use website time"
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <Label htmlFor="cf-from">From date</Label>
+                <Input id="cf-from" type="date" value={clockForm.from} onChange={(e) => setClockForm((f) => ({ ...f, from: e.target.value }))} />
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor="cf-min">Machine is behind by (min)</Label>
+                <Input
+                  id="cf-min"
+                  type="number"
+                  inputMode="numeric"
+                  value={clockForm.minutes}
+                  onChange={(e) => setClockForm((f) => ({ ...f, minutes: e.target.value }))}
+                />
+              </div>
+            </div>
+            <p className="text-xs text-muted-foreground">
+              {clockGap
+                ? `Measured from the last ${clockGap.punches} punches: the machine is ${Math.abs(clockGap.minutes)} min ${clockGap.minutes >= 0 ? "behind" : "ahead"} right now.`
+                : "Measuring the machine's clock from its recent punches…"}
+              {clockGap && String(clockGap.minutes) !== clockForm.minutes && (
+                <Button variant="link" size="sm" className="h-auto px-1 py-0 text-xs" onClick={() => setClockForm((f) => ({ ...f, minutes: String(clockGap.minutes) }))}>
+                  Use {clockGap.minutes}
+                </Button>
+              )}
+            </p>
+            <p className="text-xs text-muted-foreground">Late / on time still follows the Shift rules (start time + grace minutes).</p>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setClockOpen(false)}>Cancel</Button>
+            <Button
+              disabled={clockSaving || !clockForm.from || !/^-?\d+$/.test(clockForm.minutes.trim()) || Math.abs(Number(clockForm.minutes)) > 180}
+              onClick={async () => {
+                setClockSaving(true);
+                try {
+                  await saveClockFix({ enabled: clockForm.enabled, from_date: clockForm.from, machine_behind_minutes: Number(clockForm.minutes) });
+                  toast({
+                    title: clockForm.enabled ? "Machine clock fix on" : "Machine clock fix off",
+                    description: clockForm.enabled ? `Check-ins from ${pretty(clockForm.from)} use website time.` : "Check-ins use the machine's own time.",
+                  });
+                  setClockOpen(false);
+                  await load();
+                } catch (e) {
+                  toast({ title: "Couldn't save", description: e instanceof Error ? e.message : String(e), variant: "destructive" });
+                } finally {
+                  setClockSaving(false);
+                }
+              }}
+            >
+              {clockSaving && <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />}Save
+            </Button>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
 

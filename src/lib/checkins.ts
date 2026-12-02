@@ -17,6 +17,53 @@ export interface CheckinDay {
   note: string | null;
   /** Admin's decision for the day, if any. */
   decided_status: "ontime" | "late" | "half_day" | "absent" | null;
+  /** What the machine's own clock showed (device_checkin is corrected when the clock fix is on). */
+  machine_checkin?: string | null;
+}
+
+/**
+ * Machine clock fix: the fingerprint machine's clock is behind India time and can't
+ * be changed on the device. While on, check-in times are the moment the website
+ * received the punch (or machine time + the gap if the machine sent it late).
+ * Raw punches are never changed.
+ */
+export interface ClockFix {
+  enabled: boolean;
+  from_date: string; // YYYY-MM-DD
+  machine_behind_minutes: number;
+}
+
+export async function loadClockFix(): Promise<ClockFix | null> {
+  const { data, error } = await supabase
+    .from("checkin_clock_fix" as never)
+    .select("enabled, from_date, machine_behind_minutes")
+    .maybeSingle();
+  if (error) return null;
+  return (data as ClockFix | null) ?? null;
+}
+
+export async function saveClockFix(fix: ClockFix) {
+  const { error } = await supabase
+    .from("checkin_clock_fix" as never)
+    .upsert({ id: true, ...fix, updated_at: new Date().toISOString() } as never, { onConflict: "id" });
+  if (error) throw error;
+}
+
+/** How far behind the machine clock is right now, from its recent live punches (minutes), or null. */
+export async function measureClockGap(): Promise<{ minutes: number; punches: number } | null> {
+  const since = new Date(Date.now() - 3 * 86400000).toISOString();
+  const { data } = await supabase
+    .from("biometric_attendance_logs")
+    .select("punch_timestamp, received_at")
+    .gte("received_at", since)
+    .order("received_at", { ascending: false })
+    .limit(40);
+  const lags = (data ?? [])
+    .map((r: { punch_timestamp: string; received_at: string }) => (Date.parse(r.received_at) - Date.parse(r.punch_timestamp)) / 60000)
+    .filter((m) => Number.isFinite(m) && Math.abs(m) <= 180)
+    .sort((a, b) => a - b);
+  if (lags.length < 3) return null;
+  return { minutes: Math.round(lags[Math.floor(lags.length / 2)]), punches: lags.length };
 }
 export interface Shift {
   effective_from: string;
