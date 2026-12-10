@@ -48,6 +48,7 @@ const Admin = page(() => import("./pages/Admin"));
 const Practice = page(() => import("./pages/Practice"));
 const NewsCheck = page(() => import("./pages/NewsCheck"));
 const Followers = page(() => import("./pages/Followers"));
+const DipDesk = page(() => import("./pages/DipDesk"));
 const NotFound = page(() => import("./pages/NotFound"));
 
 
@@ -84,6 +85,7 @@ const App = () => (
               <Route path="/Followers" element={<Followers />} />
 
               {/* ADD ALL CUSTOM ROUTES ABOVE THE CATCH-ALL "*" ROUTE */}
+              <Route path="/dip-desk" element={<RequireAuth><DipDesk /></RequireAuth>} />
               <Route path="*" element={<NotFound />} />
             </Routes>
             </Suspense>

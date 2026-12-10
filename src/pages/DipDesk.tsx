@@ -1,0 +1,890 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import type { SupabaseClient } from "@supabase/supabase-js";
+import { supabase } from "@/integrations/supabase/client";
+import { useAuth } from "@/hooks/useAuth";
+import { usePageMeta } from "@/hooks/usePageMeta";
+import Navigation from "@/components/Navigation";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { AmountInput } from "@/components/ui/amount-input";
+import { Progress } from "@/components/ui/progress";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { useToast } from "@/hooks/use-toast";
+import { AlertTriangle, Copy, Loader2, Pencil, RefreshCw, Trash2 } from "lucide-react";
+import { R, exits, positionStatus, shares, type Candidate, type Row, type Trade } from "@/lib/wdsEngine";
+import {
+  COMMISSION, bothTimes, clockBoth, marketOpen, num, nyNow, pct, periodStart, shareCount, summarize, usd, type Summary,
+} from "@/lib/dipDesk";
+
+// The wds_ tables aren't in the generated types; use an untyped client for them.
+const db = supabase as unknown as SupabaseClient;
+
+interface ScanResult {
+  session: string;
+  preliminary: boolean;
+  candidates: Candidate[];
+  confirmed: Candidate[];
+  trades: Trade[];
+  open: Trade[];
+  eligibleThisWeek: number;
+  scanned: number;
+  stale: string[];
+}
+interface Position {
+  id: string;
+  symbol: string;
+  bought: string;
+  entry_price: number;
+  atr: number;
+  shares: number;
+  sold: string | null;
+  sell_price: number | null;
+}
+interface HistoryRow {
+  symbol: string;
+  book: string;
+  bought: string;
+  buy_price: number;
+  sold: string | null;
+  sell_price: number | null;
+  days: number | null;
+  net_return: number | null;
+  exit_reason: string | null;
+  source: string;
+}
+type Period = "30d" | "3m" | "12m" | "all";
+type Outcome = "all" | "win" | "loss";
+
+const PAGE = 50;
+
+/** Error text from an edge function call (the function sends {error}). */
+async function fnError(e: unknown): Promise<string> {
+  const ctx = (e as { context?: Response })?.context;
+  if (ctx && typeof ctx.json === "function") {
+    try {
+      const b = await ctx.json();
+      if (b?.error) return String(b.error);
+    } catch {
+      /* not JSON */
+    }
+  }
+  return e instanceof Error ? e.message : String(e);
+}
+
+const DipDesk = () => {
+  usePageMeta({ title: "Dip Desk", path: "/dip-desk", noindex: true });
+  const { user } = useAuth();
+  const { toast } = useToast();
+  const [access, setAccess] = useState<boolean | null>(null);
+  const [now, setNow] = useState(() => new Date());
+  useEffect(() => {
+    const t = setInterval(() => setNow(new Date()), 30000);
+    return () => clearInterval(t);
+  }, []);
+
+  useEffect(() => {
+    if (!user) return;
+    void db
+      .from("wds_access")
+      .select("user_id")
+      .eq("user_id", user.id)
+      .maybeSingle()
+      .then(({ data }) => setAccess(!!data));
+  }, [user]);
+
+  if (access === null) {
+    return (
+      <Shell>
+        <div className="flex justify-center py-24"><Loader2 className="h-6 w-6 animate-spin text-muted-foreground" /></div>
+      </Shell>
+    );
+  }
+  if (!access) {
+    return (
+      <Shell>
+        <Card className="mx-auto mt-10 max-w-md"><CardContent className="py-10 text-center text-muted-foreground">Not available</CardContent></Card>
+      </Shell>
+    );
+  }
+  return (
+    <Shell>
+      <Desk userId={user!.id} now={now} toast={toast} />
+    </Shell>
+  );
+};
+
+const Shell = ({ children }: { children: React.ReactNode }) => (
+  <div className="flex min-h-screen flex-col bg-background">
+    <Navigation />
+    <main className="mx-auto w-full max-w-7xl flex-1 px-4 pb-10 pt-20 md:pt-24">{children}</main>
+    <footer className="border-t py-4 text-center text-xs text-muted-foreground">Signals only. This page doesn't place orders.</footer>
+  </div>
+);
+
+type ToastFn = ReturnType<typeof useToast>["toast"];
+
+const Desk = ({ userId, now, toast }: { userId: string; now: Date; toast: ToastFn }) => {
+  const [account, setAccount] = useState<number | null>(null);
+  const [accountInput, setAccountInput] = useState("");
+  const [scan, setScan] = useState<{ result: ScanResult; scanned_at: string } | null>(null);
+  const [positions, setPositions] = useState<Position[]>([]);
+  const [states, setStates] = useState<Map<string, Row[]>>(new Map());
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [scanning, setScanning] = useState<{ done: number; total: number } | null>(null);
+  const [scanError, setScanError] = useState<string | null>(null);
+  const [form, setForm] = useState<
+    | null
+    | { mode: "buy" | "edit"; id?: string; symbol: string; price: string; shares: string; date: string; atr: string }
+  >(null);
+  const [sellForm, setSellForm] = useState<null | { id: string; symbol: string; price: string; date: string }>(null);
+  const [saving, setSaving] = useState(false);
+
+  const load = useCallback(async () => {
+    setLoadError(null);
+    const [s, sc, p] = await Promise.all([
+      db.from("wds_settings").select("account_size").eq("user_id", userId).maybeSingle(),
+      db.from("wds_scan").select("result, scanned_at").eq("id", 1).maybeSingle(),
+      db.from("wds_positions").select("*").eq("user_id", userId).order("bought", { ascending: false }),
+    ]);
+    const err = s.error || sc.error || p.error;
+    if (err) setLoadError(err.message);
+    if (s.data) {
+      setAccount(Number(s.data.account_size));
+      setAccountInput(String(s.data.account_size));
+    }
+    setScan(sc.data ? { result: sc.data.result as ScanResult, scanned_at: sc.data.scanned_at as string } : null);
+    const pos = ((p.data ?? []) as Position[]).map((x) => ({
+      ...x, entry_price: Number(x.entry_price), atr: Number(x.atr), sell_price: x.sell_price == null ? null : Number(x.sell_price),
+    }));
+    setPositions(pos);
+    const syms = [...new Set(pos.filter((x) => !x.sold).map((x) => x.symbol))];
+    if (syms.length) {
+      const { data, error } = await db.from("wds_state").select("symbol, rows").in("symbol", syms);
+      if (error) setLoadError(error.message);
+      setStates(new Map((data ?? []).map((r: { symbol: string; rows: Row[] }) => [r.symbol, r.rows])));
+    } else setStates(new Map());
+  }, [userId]);
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const saveAccount = async () => {
+    const v = Number(accountInput);
+    if (!(v > 0)) return toast({ title: "Enter an account size above $0", variant: "destructive" });
+    const { error } = await db.from("wds_settings").upsert({ user_id: userId, account_size: v });
+    if (error) return toast({ title: "Couldn't save", description: error.message, variant: "destructive" });
+    setAccount(v);
+    toast({ title: "Account size saved" });
+  };
+
+  const scanNow = async () => {
+    setScanError(null);
+    setScanning({ done: 0, total: 1 });
+    try {
+      let offset: number | null = 0;
+      while (offset !== null) {
+        const { data, error } = await supabase.functions.invoke("wds-scan", { body: { mode: "batch", offset } });
+        if (error) throw new Error(await fnError(error));
+        if (data?.error) throw new Error(data.error);
+        const next: number | null = data.next;
+        setScanning({ done: next ?? data.total, total: data.total });
+        offset = next;
+      }
+      const { data, error } = await supabase.functions.invoke("wds-scan", { body: { mode: "finish" } });
+      if (error) throw new Error(await fnError(error));
+      if (data?.error) throw new Error(data.error);
+      toast({ title: "Scan finished", description: `${data.scanned} symbols checked.` });
+      await load();
+    } catch (e) {
+      setScanError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setScanning(null);
+    }
+  };
+
+  // ---------- today's orders ----------
+  const t = nyNow(now);
+  const open = positions.filter((p) => !p.sold);
+  const res = scan?.result;
+  const sessionToday = !!res && res.session === t.date && !t.weekend;
+  const oldData = !!scan && marketOpen(now) && now.getTime() - Date.parse(scan.scanned_at) > 20 * 60000;
+
+  const orders = useMemo(() => {
+    if (!res) return { rows: [], skipped: [] as { symbol: string; why: string }[] };
+    const held = new Set(open.map((p) => p.symbol));
+    const soldToday = new Set(positions.filter((p) => p.sold === t.date).map((p) => p.symbol));
+    const invested = open.reduce((s, p) => s + p.entry_price * p.shares, 0);
+    let cash = account != null ? account - invested : 0;
+    let slots = R.slots - open.length;
+    const skipped: { symbol: string; why: string }[] = [];
+    const rows = res.candidates.flatMap((c) => {
+      if (held.has(c.symbol)) return (skipped.push({ symbol: c.symbol, why: "you hold it" }), []);
+      if (soldToday.has(c.symbol)) return (skipped.push({ symbol: c.symbol, why: "sold today" }), []);
+      const e = exits(c.limit, c.atr);
+      if (account == null) return [{ c, qty: null as number | null, room: true, ...e }];
+      const qty = slots > 0 && cash > 0 ? shares(account, c.limit, c.atr, cash) : 0;
+      if (qty <= 0) return [{ c, qty: 0, room: false, ...e }];
+      cash -= qty * c.limit;
+      slots -= 1;
+      return [{ c, qty, room: true, ...e }];
+    });
+    return { rows, skipped };
+  }, [res, open, positions, account, t.date]);
+
+  const status = !sessionToday
+    ? "The market is closed today (weekend or holiday), or today's session hasn't started. No orders to place."
+    : t.hm < 1530
+      ? "Early look. Scan again at 3:30 pm."
+      : t.hm <= 1545
+        ? "Place these limit-on-close orders now."
+        : "Too late for new orders today.";
+
+  const copy = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast({ title: "Copied", description: text });
+    } catch {
+      toast({ title: "Couldn't copy", description: text, variant: "destructive" });
+    }
+  };
+
+  // ---------- positions ----------
+  const savePosition = async () => {
+    if (!form) return;
+    const price = Number(form.price), qty = Number(form.shares), atr = Number(form.atr);
+    if (!(price > 0) || !(qty > 0) || !Number.isInteger(qty) || !(atr > 0) || !form.date || !form.symbol.trim())
+      return toast({ title: "Check the fields", description: "Price, shares (whole number), ATR and date are needed.", variant: "destructive" });
+    setSaving(true);
+    const row = { symbol: form.symbol.trim().toUpperCase(), bought: form.date, entry_price: price, shares: qty, atr };
+    const { error } =
+      form.mode === "edit" && form.id
+        ? await db.from("wds_positions").update(row).eq("id", form.id)
+        : await db.from("wds_positions").insert({ ...row, user_id: userId });
+    setSaving(false);
+    if (error) return toast({ title: "Couldn't save", description: error.message, variant: "destructive" });
+    setForm(null);
+    void load();
+  };
+  const saveSale = async () => {
+    if (!sellForm) return;
+    const price = Number(sellForm.price);
+    if (!(price > 0) || !sellForm.date) return toast({ title: "Enter the sell price and date", variant: "destructive" });
+    setSaving(true);
+    const { error } = await db.from("wds_positions").update({ sold: sellForm.date, sell_price: price }).eq("id", sellForm.id);
+    setSaving(false);
+    if (error) return toast({ title: "Couldn't save", description: error.message, variant: "destructive" });
+    setSellForm(null);
+    void load();
+  };
+  const removePosition = async (p: Position) => {
+    if (!window.confirm(`Delete ${p.symbol} bought ${p.bought}?`)) return;
+    const { error } = await db.from("wds_positions").delete().eq("id", p.id);
+    if (error) return toast({ title: "Couldn't delete", description: error.message, variant: "destructive" });
+    void load();
+  };
+
+  return (
+    <div className="space-y-6 animate-fade-in">
+      <div>
+        <h1 className="font-['Space_Grotesk'] text-3xl font-bold">Dip Desk</h1>
+        <p className="text-sm text-muted-foreground">Weekly Dip Scalp · S&amp;P 500 and 20 ETFs · {clockBoth(now)}</p>
+      </div>
+
+      {loadError && <ErrorBox text={loadError} />}
+
+      {/* Top bar */}
+      <Card>
+        <CardContent className="flex flex-col gap-4 p-4 md:flex-row md:items-end md:justify-between">
+          <div className="flex flex-wrap items-end gap-2">
+            <div className="space-y-1">
+              <Label htmlFor="acct">Account size ($)</Label>
+              <AmountInput id="acct" value={accountInput} onValueChange={setAccountInput} allowDecimal={false} className="w-44" placeholder="e.g. 1000000" />
+            </div>
+            <Button variant="outline" onClick={() => void saveAccount()} disabled={!accountInput || Number(accountInput) === account}>
+              Save
+            </Button>
+          </div>
+          <div className="space-y-1 text-sm md:text-right">
+            <p className="text-muted-foreground">
+              Last scan: {scan ? bothTimes(scan.scanned_at) : "never"}
+              {res ? ` · session ${res.session}${res.preliminary ? " (prices still moving)" : ""}` : ""}
+            </p>
+            <Button onClick={() => void scanNow()} disabled={!!scanning} className="gap-2">
+              {scanning ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
+              {scanning ? "Scanning…" : "Scan now"}
+            </Button>
+          </div>
+        </CardContent>
+        {scanning && (
+          <CardContent className="space-y-1 pt-0">
+            <Progress value={(scanning.done / scanning.total) * 100} />
+            <p className="text-xs text-muted-foreground">
+              {scanning.total > 1 ? `${scanning.done} of ${scanning.total} symbols loaded` : "Starting…"}
+            </p>
+          </CardContent>
+        )}
+        {scanError && <CardContent className="pt-0"><ErrorBox text={`Scan failed: ${scanError}`} /></CardContent>}
+        {oldData && (
+          <CardContent className="pt-0">
+            <div className="flex items-center gap-2 rounded-md border border-amber-500/50 bg-amber-500/10 p-3 text-sm font-medium text-amber-700 dark:text-amber-400">
+              <AlertTriangle className="h-4 w-4" /> Old data: the last scan is more than 20 minutes old and the market is open. Scan again.
+            </div>
+          </CardContent>
+        )}
+      </Card>
+
+      {/* Today's orders */}
+      <Card>
+        <CardHeader>
+          <CardTitle className="font-['Space_Grotesk']">Today's orders</CardTitle>
+          <CardDescription className="font-medium text-foreground">{status}</CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          {!res ? (
+            <p className="text-sm text-muted-foreground">No scan yet. Press Scan now.</p>
+          ) : !sessionToday ? null : account == null ? (
+            <p className="text-sm text-amber-700 dark:text-amber-400">Enter your account size above to see share quantities.</p>
+          ) : null}
+          {res && sessionToday && (
+            <>
+              {!res.candidates.some((c) => c.qualifies) && <p className="font-medium">No trades today</p>}
+              {orders.rows.length > 0 && (
+                <div className="overflow-x-auto">
+                  <Table className="min-w-[1100px] [&_td]:whitespace-nowrap [&_th]:whitespace-nowrap">
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead>Symbol</TableHead>
+                        <TableHead className="text-right">Price now</TableHead>
+                        <TableHead className="text-right">IBS</TableHead>
+                        <TableHead className="text-right">RSI(2)</TableHead>
+                        <TableHead className="text-right">Last week RSI(2)</TableHead>
+                        <TableHead className="text-right">Limit price</TableHead>
+                        <TableHead className="text-right">Shares</TableHead>
+                        <TableHead className="text-right">Dollars needed</TableHead>
+                        <TableHead className="text-right">Est. target</TableHead>
+                        <TableHead className="text-right">Est. stop</TableHead>
+                        <TableHead>Order to copy</TableHead>
+                        <TableHead />
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {orders.rows.map(({ c, qty, room, target, stop }) => {
+                        const ticket = qty ? `BUY ${shareCount(qty)} ${c.symbol}, limit-on-close at $${c.limit.toFixed(2)}` : "";
+                        return (
+                          <TableRow key={c.symbol}>
+                            <TableCell>
+                              <div className="font-semibold">{c.symbol}</div>
+                              <div className="flex flex-wrap items-center gap-1">
+                                <Badge variant={c.qualifies ? "default" : "outline"}>{c.qualifies ? "Signal now" : "Close to a signal"}</Badge>
+                                <span className="text-xs text-muted-foreground">{c.book}</span>
+                              </div>
+                            </TableCell>
+                            <TableCell className="text-right tabular-nums">{usd(c.price)}</TableCell>
+                            <TableCell className="text-right tabular-nums">{num(c.ibs)}</TableCell>
+                            <TableCell className="text-right tabular-nums">{num(c.rsi2, 1)}</TableCell>
+                            <TableCell className="text-right tabular-nums">{num(c.wk, 1)}</TableCell>
+                            <TableCell className="text-right font-semibold tabular-nums">{usd(c.limit)}</TableCell>
+                            {!room ? (
+                              <TableCell colSpan={2} className="text-right text-muted-foreground">No room</TableCell>
+                            ) : (
+                              <>
+                                <TableCell className="text-right font-semibold tabular-nums">{qty == null ? "—" : shareCount(qty)}</TableCell>
+                                <TableCell className="text-right tabular-nums">{qty == null ? "—" : usd(qty * c.limit)}</TableCell>
+                              </>
+                            )}
+                            <TableCell className="text-right tabular-nums text-green-600">{usd(target)}</TableCell>
+                            <TableCell className="text-right tabular-nums text-red-600">{usd(stop)}</TableCell>
+                            <TableCell>
+                              {ticket ? (
+                                <div className="flex items-center gap-1">
+                                  <code className="whitespace-nowrap rounded bg-muted px-1.5 py-0.5 text-xs">{ticket}</code>
+                                  <Button size="icon" variant="ghost" className="h-7 w-7" onClick={() => void copy(ticket)} aria-label={`Copy order for ${c.symbol}`}>
+                                    <Copy className="h-3.5 w-3.5" />
+                                  </Button>
+                                </div>
+                              ) : (
+                                <span className="text-xs text-muted-foreground">—</span>
+                              )}
+                            </TableCell>
+                            <TableCell>
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                onClick={() =>
+                                  setForm({
+                                    mode: "buy", symbol: c.symbol, price: c.limit.toFixed(2), shares: qty ? String(qty) : "", date: t.date, atr: String(Number(c.atr.toFixed(4))),
+                                  })
+                                }
+                              >
+                                I bought this
+                              </Button>
+                            </TableCell>
+                          </TableRow>
+                        );
+                      })}
+                    </TableBody>
+                  </Table>
+                </div>
+              )}
+              {orders.skipped.length > 0 && (
+                <p className="text-xs text-muted-foreground">Skipped: {orders.skipped.map((s) => `${s.symbol} (${s.why})`).join(", ")}</p>
+              )}
+              {t.hm >= 1600 && !res.preliminary && (
+                <div className="space-y-1 rounded-md border p-3">
+                  <p className="text-sm font-medium">Signals at the final close, for the record. Don't buy these the next morning.</p>
+                  <p className="text-sm text-muted-foreground">
+                    {res.confirmed.length
+                      ? res.confirmed.map((c) => `${c.symbol} (close ${usd(c.price)}, IBS ${num(c.ibs)}, RSI(2) ${num(c.rsi2, 1)})`).join(" · ")
+                      : "None."}
+                  </p>
+                </div>
+              )}
+            </>
+          )}
+          {res && res.stale.length > 0 && (
+            <p className="text-xs text-muted-foreground">Not on today's session: {res.stale.join(", ")}</p>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* My positions */}
+      <Card>
+        <CardHeader>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <CardTitle className="font-['Space_Grotesk']">My positions</CardTitle>
+            <Button size="sm" variant="outline" onClick={() => setForm({ mode: "buy", symbol: "", price: "", shares: "", date: t.date, atr: "" })}>
+              Add a position
+            </Button>
+          </div>
+          <CardDescription>Place the target as a good-till-cancelled limit sell for regular hours only, not pre-market.</CardDescription>
+        </CardHeader>
+        <CardContent>
+          {open.length === 0 ? (
+            <p className="text-sm text-muted-foreground">No open positions.</p>
+          ) : (
+            <div className="overflow-x-auto">
+              <Table className="min-w-[1000px] [&_td]:whitespace-nowrap [&_th]:whitespace-nowrap">
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Symbol</TableHead>
+                    <TableHead>Bought</TableHead>
+                    <TableHead className="text-right">Entry</TableHead>
+                    <TableHead className="text-right">Shares</TableHead>
+                    <TableHead className="text-right">Days held</TableHead>
+                    <TableHead className="text-right">Last close</TableHead>
+                    <TableHead className="text-right">Profit / loss</TableHead>
+                    <TableHead className="text-right">Target sell price</TableHead>
+                    <TableHead className="text-right">Stop price</TableHead>
+                    <TableHead>Action</TableHead>
+                    <TableHead />
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {open.map((p) => {
+                    const rows = states.get(p.symbol);
+                    const st = rows ? positionStatus(rows, p.bought, p.entry_price, p.atr) : null;
+                    const e = st ?? exits(p.entry_price, p.atr);
+                    const pl = st ? (st.price - p.entry_price) * p.shares : null;
+                    const alert = st && st.action !== "Hold";
+                    return (
+                      <TableRow key={p.id} className={alert ? "bg-amber-500/10" : undefined}>
+                        <TableCell className="font-semibold">{p.symbol}</TableCell>
+                        <TableCell>{p.bought}</TableCell>
+                        <TableCell className="text-right tabular-nums">{usd(p.entry_price)}</TableCell>
+                        <TableCell className="text-right tabular-nums">{shareCount(p.shares)}</TableCell>
+                        <TableCell className="text-right tabular-nums">{st ? st.days : "—"}</TableCell>
+                        <TableCell className="text-right tabular-nums">{st ? usd(st.price) : "—"}</TableCell>
+                        <TableCell className={`text-right tabular-nums ${pl == null ? "" : pl >= 0 ? "text-green-600" : "text-red-600"}`}>
+                          {pl == null ? "—" : `${usd(pl)} (${pct(st!.price / p.entry_price - 1)})`}
+                        </TableCell>
+                        <TableCell className="text-right font-semibold tabular-nums">{usd(e.target)}</TableCell>
+                        <TableCell className="text-right tabular-nums">{usd(e.stop)}</TableCell>
+                        <TableCell className={alert ? "font-semibold text-amber-700 dark:text-amber-400" : ""}>
+                          {st ? st.action : "No price data yet. Scan to update."}
+                        </TableCell>
+                        <TableCell>
+                          <div className="flex justify-end gap-1">
+                            <Button size="sm" variant="outline" onClick={() => setSellForm({ id: p.id, symbol: p.symbol, price: st ? st.price.toFixed(2) : "", date: t.date })}>
+                              Sold
+                            </Button>
+                            <Button
+                              size="icon"
+                              variant="ghost"
+                              className="h-8 w-8"
+                              aria-label={`Edit ${p.symbol}`}
+                              onClick={() => setForm({ mode: "edit", id: p.id, symbol: p.symbol, price: String(p.entry_price), shares: String(p.shares), date: p.bought, atr: String(p.atr) })}
+                            >
+                              <Pencil className="h-4 w-4" />
+                            </Button>
+                            <Button size="icon" variant="ghost" className="h-8 w-8" aria-label={`Delete ${p.symbol}`} onClick={() => void removePosition(p)}>
+                              <Trash2 className="h-4 w-4 text-destructive" />
+                            </Button>
+                          </div>
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })}
+                </TableBody>
+              </Table>
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
+      <PastTrades open={res?.open ?? []} positions={positions} onEdit={(p) => setForm({ mode: "edit", id: p.id, symbol: p.symbol, price: String(p.entry_price), shares: String(p.shares), date: p.bought, atr: String(p.atr) })} onDelete={(p) => void removePosition(p)} />
+
+      {/* Buy / edit form */}
+      <Dialog open={!!form} onOpenChange={(o) => !o && setForm(null)}>
+        <DialogContent className="sm:max-w-md">
+          {form && (
+            <>
+              <DialogHeader>
+                <DialogTitle>{form.mode === "edit" ? `Edit ${form.symbol}` : form.symbol ? `I bought ${form.symbol}` : "Add a position"}</DialogTitle>
+                <DialogDescription>Enter what you actually got filled at.</DialogDescription>
+              </DialogHeader>
+              <div className="grid grid-cols-2 gap-3">
+                <Field label="Symbol">
+                  <Input value={form.symbol} onChange={(e) => setForm({ ...form, symbol: e.target.value.toUpperCase() })} />
+                </Field>
+                <Field label="Date bought (New York)">
+                  <Input type="date" value={form.date} onChange={(e) => setForm({ ...form, date: e.target.value })} />
+                </Field>
+                <Field label="Fill price ($)">
+                  <Input inputMode="decimal" value={form.price} onChange={(e) => setForm({ ...form, price: e.target.value })} />
+                </Field>
+                <Field label="Shares">
+                  <Input inputMode="numeric" value={form.shares} onChange={(e) => setForm({ ...form, shares: e.target.value.replace(/\D/g, "") })} />
+                </Field>
+                <Field label="ATR (from the scan)">
+                  <Input inputMode="decimal" value={form.atr} onChange={(e) => setForm({ ...form, atr: e.target.value })} />
+                </Field>
+                {Number(form.price) > 0 && Number(form.atr) > 0 && (
+                  <div className="text-xs text-muted-foreground">
+                    Target {usd(exits(Number(form.price), Number(form.atr)).target)}
+                    <br />
+                    Stop {usd(exits(Number(form.price), Number(form.atr)).stop)}
+                  </div>
+                )}
+              </div>
+              <DialogFooter>
+                <Button variant="outline" onClick={() => setForm(null)}>Cancel</Button>
+                <Button onClick={() => void savePosition()} disabled={saving}>{saving && <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />}Save</Button>
+              </DialogFooter>
+            </>
+          )}
+        </DialogContent>
+      </Dialog>
+
+      {/* Sold form */}
+      <Dialog open={!!sellForm} onOpenChange={(o) => !o && setSellForm(null)}>
+        <DialogContent className="sm:max-w-sm">
+          {sellForm && (
+            <>
+              <DialogHeader>
+                <DialogTitle>Sold {sellForm.symbol}</DialogTitle>
+                <DialogDescription>Enter the price you sold at.</DialogDescription>
+              </DialogHeader>
+              <div className="grid grid-cols-2 gap-3">
+                <Field label="Sell price ($)">
+                  <Input inputMode="decimal" value={sellForm.price} onChange={(e) => setSellForm({ ...sellForm, price: e.target.value })} />
+                </Field>
+                <Field label="Date sold (New York)">
+                  <Input type="date" value={sellForm.date} onChange={(e) => setSellForm({ ...sellForm, date: e.target.value })} />
+                </Field>
+              </div>
+              <DialogFooter>
+                <Button variant="outline" onClick={() => setSellForm(null)}>Cancel</Button>
+                <Button onClick={() => void saveSale()} disabled={saving}>Save</Button>
+              </DialogFooter>
+            </>
+          )}
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+};
+
+const Field = ({ label, children }: { label: string; children: React.ReactNode }) => (
+  <div className="space-y-1">
+    <Label>{label}</Label>
+    {children}
+  </div>
+);
+
+const ErrorBox = ({ text }: { text: string }) => (
+  <div className="flex items-start gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-3 text-sm text-destructive">
+    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" /> {text}
+  </div>
+);
+
+const SummaryBar = ({ s, extra }: { s: Summary | null; extra?: React.ReactNode }) => {
+  if (!s) return <div className="skeleton-shimmer h-16 rounded-md" />;
+  const items: [string, string][] = [
+    ["Trades", String(s.trades)],
+    ["Win rate", s.winRate == null ? "—" : `${(s.winRate * 100).toFixed(1)}%`],
+    ["Avg per trade", pct(s.avg)],
+    ["Avg win", pct(s.avgWin)],
+    ["Avg loss", pct(s.avgLoss)],
+    ["Worst trade", pct(s.worst)],
+    ["Longest losing streak", String(s.losingStreak)],
+  ];
+  return (
+    <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-8">
+      {items.map(([k, v]) => (
+        <div key={k} className="rounded-md border p-2">
+          <p className="text-xs text-muted-foreground">{k}</p>
+          <p className="font-semibold tabular-nums">{v}</p>
+        </div>
+      ))}
+      {extra}
+    </div>
+  );
+};
+
+const PastTrades = ({
+  open, positions, onEdit, onDelete,
+}: { open: Trade[]; positions: Position[]; onEdit: (p: Position) => void; onDelete: (p: Position) => void }) => {
+  const [period, setPeriod] = useState<Period>("30d");
+  const [symbol, setSymbol] = useState("");
+  const [outcome, setOutcome] = useState<Outcome>("all");
+  const [rows, setRows] = useState<HistoryRow[]>([]);
+  const [count, setCount] = useState(0);
+  const [summary, setSummary] = useState<Summary | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const sym = symbol.trim().toUpperCase();
+  const from = periodStart(period);
+
+  // Same filters for the list and the summary.
+  const filtered = useCallback(
+    (cols: string, withCount = false) => {
+      let x = db.from("wds_history").select(cols, withCount ? { count: "exact" } : undefined);
+      if (from) x = x.gte("bought", from);
+      if (sym) x = x.eq("symbol", sym);
+      if (outcome === "win") x = x.gt("net_return", 0);
+      if (outcome === "loss") x = x.lte("net_return", 0);
+      return x;
+    },
+    [from, sym, outcome],
+  );
+
+  const loadPage = useCallback(
+    async (offset: number) => {
+      setBusy(true);
+      setError(null);
+      const { data, error: e, count: n } = await filtered("*", true)
+        .order("bought", { ascending: false })
+        .order("symbol")
+        .range(offset, offset + PAGE - 1);
+      setBusy(false);
+      if (e) return setError(e.message);
+      const got = (data ?? []) as unknown as HistoryRow[];
+      setRows((r) => (offset === 0 ? got : [...r, ...got]));
+      setCount(n ?? 0);
+    },
+    [filtered],
+  );
+
+  useEffect(() => {
+    void loadPage(0);
+    setSummary(null);
+    let alive = true;
+    void (async () => {
+      const all: number[] = [];
+      for (let a = 0; ; a += 1000) {
+        const { data, error: e } = await filtered("net_return, bought, symbol")
+          .order("bought")
+          .order("symbol")
+          .range(a, a + 999);
+        if (e) {
+          if (alive) setError(e.message);
+          return;
+        }
+        all.push(...((data ?? []) as unknown as { net_return: number | null }[]).map((r) => Number(r.net_return ?? 0)));
+        if (!data || data.length < 1000) break;
+      }
+      if (alive) setSummary(summarize(all));
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [loadPage, filtered]);
+
+  const openRows = open.filter(
+    (o) => (!from || o.bought >= from) && (!sym || o.symbol === sym) && (outcome === "all" || (outcome === "win" ? o.ret > 0 : o.ret <= 0)),
+  );
+
+  // My own closed positions, after commission.
+  const mine = positions
+    .filter((p) => p.sold && p.sell_price != null)
+    .filter((p) => (!from || p.bought >= from) && (!sym || p.symbol === sym))
+    .map((p) => {
+      const cost = p.entry_price * p.shares;
+      const profit = (p.sell_price! - p.entry_price) * p.shares - 2 * COMMISSION * p.shares;
+      return { p, profit, ret: profit / cost, days: Math.round((Date.parse(p.sold!) - Date.parse(p.bought)) / 86400000) };
+    })
+    .filter((x) => outcome === "all" || (outcome === "win" ? x.ret > 0 : x.ret <= 0));
+  const mineSorted = [...mine].sort((a, b) => a.p.bought.localeCompare(b.p.bought));
+  const mineSummary = summarize(mineSorted.map((x) => x.ret));
+  const mineProfit = mine.reduce((s, x) => s + x.profit, 0);
+
+  return (
+    <Card>
+      <CardHeader className="space-y-3">
+        <CardTitle className="font-['Space_Grotesk']">Past trades</CardTitle>
+        <div className="flex flex-wrap gap-2">
+          <Select value={period} onValueChange={(v) => setPeriod(v as Period)}>
+            <SelectTrigger className="w-40"><SelectValue /></SelectTrigger>
+            <SelectContent>
+              <SelectItem value="30d">Last 30 days</SelectItem>
+              <SelectItem value="3m">Last 3 months</SelectItem>
+              <SelectItem value="12m">Last 12 months</SelectItem>
+              <SelectItem value="all">All</SelectItem>
+            </SelectContent>
+          </Select>
+          <Input value={symbol} onChange={(e) => setSymbol(e.target.value)} placeholder="Symbol" className="w-28 uppercase" aria-label="Symbol" />
+          <Select value={outcome} onValueChange={(v) => setOutcome(v as Outcome)}>
+            <SelectTrigger className="w-36"><SelectValue /></SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">Winners and losers</SelectItem>
+              <SelectItem value="win">Winners</SelectItem>
+              <SelectItem value="loss">Losers</SelectItem>
+            </SelectContent>
+          </Select>
+        </div>
+      </CardHeader>
+      <CardContent>
+        <Tabs defaultValue="model">
+          <TabsList className="h-auto flex-wrap">
+            <TabsTrigger value="model">Model results</TabsTrigger>
+            <TabsTrigger value="mine">My trades</TabsTrigger>
+          </TabsList>
+          <TabsContent value="model" className="space-y-3">
+            <p className="text-sm text-muted-foreground">Model results. Buys at the final closing price, so real results will be lower.</p>
+            {error && <ErrorBox text={error} />}
+            <SummaryBar s={summary} />
+            <div className="overflow-x-auto">
+              <Table className="min-w-[800px]">
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Symbol</TableHead>
+                    <TableHead>Bought</TableHead>
+                    <TableHead className="text-right">Buy price</TableHead>
+                    <TableHead>Sold</TableHead>
+                    <TableHead className="text-right">Sell price</TableHead>
+                    <TableHead className="text-right">Days</TableHead>
+                    <TableHead className="text-right">Net return</TableHead>
+                    <TableHead>Reason</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {openRows.map((o) => (
+                    <TableRow key={`open-${o.symbol}`} className="bg-primary/5">
+                      <TableCell className="font-semibold">{o.symbol}</TableCell>
+                      <TableCell>{o.bought}</TableCell>
+                      <TableCell className="text-right tabular-nums">{usd(o.buy)}</TableCell>
+                      <TableCell>—</TableCell>
+                      <TableCell className="text-right tabular-nums">{usd(o.sell)} now</TableCell>
+                      <TableCell className="text-right tabular-nums">{o.days}</TableCell>
+                      <TableCell className={`text-right tabular-nums ${o.ret >= 0 ? "text-green-600" : "text-red-600"}`}>{pct(o.ret)}</TableCell>
+                      <TableCell><Badge variant="outline">Open</Badge></TableCell>
+                    </TableRow>
+                  ))}
+                  {rows.map((r) => {
+                    const ret = r.net_return == null ? null : Number(r.net_return);
+                    return (
+                      <TableRow key={`${r.symbol}-${r.bought}`}>
+                        <TableCell className="font-semibold">{r.symbol}</TableCell>
+                        <TableCell>{r.bought}</TableCell>
+                        <TableCell className="text-right tabular-nums">{usd(Number(r.buy_price))}</TableCell>
+                        <TableCell>{r.sold ?? "—"}</TableCell>
+                        <TableCell className="text-right tabular-nums">{r.sell_price == null ? "—" : usd(Number(r.sell_price))}</TableCell>
+                        <TableCell className="text-right tabular-nums">{r.days ?? "—"}</TableCell>
+                        <TableCell className={`text-right tabular-nums ${ret == null ? "" : ret > 0 ? "text-green-600" : "text-red-600"}`}>{pct(ret)}</TableCell>
+                        <TableCell className="text-sm">{r.exit_reason ?? "—"}</TableCell>
+                      </TableRow>
+                    );
+                  })}
+                  {!busy && rows.length === 0 && openRows.length === 0 && (
+                    <TableRow><TableCell colSpan={8} className="text-center text-muted-foreground">No trades for this filter.</TableCell></TableRow>
+                  )}
+                </TableBody>
+              </Table>
+            </div>
+            <div className="flex items-center justify-between text-sm text-muted-foreground">
+              <span>Showing {rows.length} of {count} closed trades{openRows.length ? ` + ${openRows.length} open (not in the summary)` : ""}</span>
+              {rows.length < count && (
+                <Button variant="outline" size="sm" disabled={busy} onClick={() => void loadPage(rows.length)}>
+                  {busy && <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />}Load 50 more
+                </Button>
+              )}
+            </div>
+          </TabsContent>
+          <TabsContent value="mine" className="space-y-3">
+            <p className="text-sm text-muted-foreground">Your own closed positions, after ${COMMISSION} per share each side.</p>
+            <SummaryBar
+              s={mineSummary}
+              extra={
+                <div className="rounded-md border p-2">
+                  <p className="text-xs text-muted-foreground">Profit after costs</p>
+                  <p className={`font-semibold tabular-nums ${mineProfit >= 0 ? "text-green-600" : "text-red-600"}`}>{usd(mineProfit)}</p>
+                </div>
+              }
+            />
+            <div className="overflow-x-auto">
+              <Table className="min-w-[900px]">
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Symbol</TableHead>
+                    <TableHead>Bought</TableHead>
+                    <TableHead className="text-right">Buy price</TableHead>
+                    <TableHead>Sold</TableHead>
+                    <TableHead className="text-right">Sell price</TableHead>
+                    <TableHead className="text-right">Days</TableHead>
+                    <TableHead className="text-right">Shares</TableHead>
+                    <TableHead className="text-right">Net return</TableHead>
+                    <TableHead className="text-right">Profit</TableHead>
+                    <TableHead />
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {mine.length === 0 ? (
+                    <TableRow><TableCell colSpan={10} className="text-center text-muted-foreground">No closed positions for this filter.</TableCell></TableRow>
+                  ) : (
+                    [...mine].sort((a, b) => b.p.sold!.localeCompare(a.p.sold!)).map(({ p, profit, ret, days }) => (
+                      <TableRow key={p.id}>
+                        <TableCell className="font-semibold">{p.symbol}</TableCell>
+                        <TableCell>{p.bought}</TableCell>
+                        <TableCell className="text-right tabular-nums">{usd(p.entry_price)}</TableCell>
+                        <TableCell>{p.sold}</TableCell>
+                        <TableCell className="text-right tabular-nums">{usd(p.sell_price)}</TableCell>
+                        <TableCell className="text-right tabular-nums">{days}</TableCell>
+                        <TableCell className="text-right tabular-nums">{shareCount(p.shares)}</TableCell>
+                        <TableCell className={`text-right tabular-nums ${ret > 0 ? "text-green-600" : "text-red-600"}`}>{pct(ret)}</TableCell>
+                        <TableCell className={`text-right tabular-nums ${profit > 0 ? "text-green-600" : "text-red-600"}`}>{usd(profit)}</TableCell>
+                        <TableCell>
+                          <div className="flex justify-end gap-1">
+                            <Button size="icon" variant="ghost" className="h-8 w-8" aria-label={`Edit ${p.symbol}`} onClick={() => onEdit(p)}><Pencil className="h-4 w-4" /></Button>
+                            <Button size="icon" variant="ghost" className="h-8 w-8" aria-label={`Delete ${p.symbol}`} onClick={() => onDelete(p)}><Trash2 className="h-4 w-4 text-destructive" /></Button>
+                          </div>
+                        </TableCell>
+                      </TableRow>
+                    ))
+                  )}
+                </TableBody>
+              </Table>
+            </div>
+          </TabsContent>
+        </Tabs>
+      </CardContent>
+    </Card>
+  );
+};
+
+export default DipDesk;

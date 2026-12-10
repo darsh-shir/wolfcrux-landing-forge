@@ -5,3 +5,6 @@ verify_jwt = true
 
 [functions.adms-attendance]
 verify_jwt = false
+
+[functions.wds-scan]
+verify_jwt = false
