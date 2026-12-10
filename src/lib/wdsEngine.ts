@@ -5,6 +5,7 @@ export interface Row extends Bar { ibs: number | null; atr: number; sma200: numb
 export interface SymState { symbol: string; book: Book; rows: Row[] }
 export interface Trade { symbol: string; book: Book; bought: string; buy: number; atr: number; target: number; stop: number; days: number; sold: string | null; sell: number; result: string; ret: number }
 export interface Candidate { symbol: string; book: Book; price: number; ibs: number; rsi2: number; wk: number; atr: number; limit: number; qualifies: boolean }
+export interface Option extends Candidate { group: "sp500" | "other"; tradable: boolean }
 
 export const R = { ibsEtf: 0.10, ibsStock: 0.05, wkMax: 15, perDay: 2, slots: 8, tp: 0.15, sl: 7, maxDays: 20, bdDays: 10, bdAtr: 2, bdLook: 3, volTarget: 0.0225, lo: 0.5, hi: 1.5, comm: 0.014, watchIbs: 0.20, watchPerBook: 5 };
 export const ETFS = ["SPY","QQQ","IWM","DIA","XLF","XLK","XLE","XLV","XLY","XLP","XLI","XLB","XLU","XLRE","XLC","SMH","XBI","XHB","XRT","KRE"];
@@ -59,8 +60,9 @@ export function positionStatus(rows: Row[], buyDate: string, entry: number, atr:
   return { ...e, days, price: last?.c ?? entry, action };
 }
 
-/** Whole scan. states = every symbol's recent rows (about 45 sessions). preliminary = today's bar isn't final yet. */
-export function runScan(states: SymState[], preliminary: boolean) {
+/** Whole scan. states = every symbol's recent rows (about 45 sessions). preliminary = today's bar isn't final yet.
+ *  others = stocks outside the S&P 500: shown as options only, never traded or logged. */
+export function runScan(states: SymState[], preliminary: boolean, others: SymState[] = []) {
   const spy = states.find(s => s.symbol === "SPY"); if (!spy) throw new Error("SPY is missing");
   const sessions = spy.rows.map(r => r.d), session = sessions[sessions.length - 1];
   const by = new Map(states.map(s => [s.symbol, new Map(s.rows.map((r, i) => [r.d, i]))]));
@@ -97,5 +99,10 @@ export function runScan(states: SymState[], preliminary: boolean) {
   const toC = (x: { symbol: string; book: Book; r: Row }): Candidate => ({ symbol: x.symbol, book: x.book, price: x.r.c, ibs: x.r.ibs!, rsi2: x.r.rsi2!, wk: x.r.wk!, atr: x.r.atr, limit: Math.floor((x.r.l + ibsLim(x.book) * (x.r.h - x.r.l)) * 100) / 100, qualifies: x.r.ibs! < ibsLim(x.book) });
   const watch = today.filter(x => x.r.ibs! < R.watchIbs).map(toC).sort(cmp);
   const candidates = (["ETF", "stock"] as Book[]).flatMap(b => watch.filter(x => x.book === b).slice(0, R.watchPerBook)).sort(cmp);
-  return { session, preliminary, candidates, confirmed: preliminary ? [] : picks(session, () => false).map(toC), trades: trades.sort((a, b) => b.bought.localeCompare(a.bought)), open: openNow, eligibleThisWeek: today.length, scanned: states.length, stale: states.filter(s => s.rows[s.rows.length - 1]?.d !== session).map(s => s.symbol) };
+  // everything worth seeing: S&P 500 and ETFs first, then other stocks; highest price first inside each group
+  const tradable = new Set(candidates.map(x => x.symbol));
+  const more = others.flatMap(s => { const r = s.rows[s.rows.length - 1]; return r && r.d === session && r.c >= 5 && eligible(r, s.book) && r.ibs! < R.watchIbs ? [toC({ symbol: s.symbol, book: s.book, r })] : []; });
+  const options: Option[] = [...watch.map(x => ({ ...x, group: "sp500" as const, tradable: tradable.has(x.symbol) })), ...more.map(x => ({ ...x, group: "other" as const, tradable: false }))]
+    .sort((a, b) => (a.group === b.group ? b.price - a.price : a.group === "sp500" ? -1 : 1));
+  return { session, preliminary, candidates, options, othersScanned: others.length, confirmed: preliminary ? [] : picks(session, () => false).map(toC), trades: trades.sort((a, b) => b.bought.localeCompare(a.bought)), open: openNow, eligibleThisWeek: today.length, scanned: states.length, stale: states.filter(s => s.rows[s.rows.length - 1]?.d !== session).map(s => s.symbol) };
 }

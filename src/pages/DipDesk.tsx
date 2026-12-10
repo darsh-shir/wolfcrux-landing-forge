@@ -17,7 +17,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { useToast } from "@/hooks/use-toast";
 import { AlertTriangle, Copy, Loader2, Pencil, RefreshCw, Trash2 } from "lucide-react";
-import { R, exits, positionStatus, shares, type Candidate, type Row, type Trade } from "@/lib/wdsEngine";
+import { R, exits, positionStatus, shares, type Candidate, type Option, type Row, type Trade } from "@/lib/wdsEngine";
 import {
   COMMISSION, bothTimes, clockBoth, marketOpen, num, nyNow, pct, periodStart, shareCount, summarize, usd, type Summary,
 } from "@/lib/dipDesk";
@@ -29,6 +29,9 @@ interface ScanResult {
   session: string;
   preliminary: boolean;
   candidates: Candidate[];
+  /** S&P 500 and ETFs first, then other stocks (view only); highest price first in each group. */
+  options?: Option[];
+  othersScanned?: number;
   confirmed: Candidate[];
   trades: Trade[];
   open: Trade[];
@@ -453,6 +456,8 @@ const Desk = ({ userId, now, toast }: { userId: string; now: Date; toast: ToastF
         </CardContent>
       </Card>
 
+      <AllStocks res={res} onRefreshed={load} toast={toast} />
+
       {/* My positions */}
       <Card>
         <CardHeader>
@@ -644,6 +649,145 @@ const SummaryBar = ({ s, extra }: { s: Summary | null; extra?: React.ReactNode }
       ))}
       {extra}
     </div>
+  );
+};
+
+type StockFilter = "all" | "sp500" | "signal";
+
+/** Everything the scan found worth seeing. Other stocks are view only: never traded. */
+const AllStocks = ({ res, onRefreshed, toast }: { res: ScanResult | undefined; onRefreshed: () => Promise<void>; toast: ToastFn }) => {
+  const [filter, setFilter] = useState<StockFilter>("all");
+  const [refreshing, setRefreshing] = useState<{ done: number; total: number } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const options = res?.options ?? [];
+  // Keep the scan's order: S&P 500 and ETFs always first. Filters only hide rows.
+  const shown = options.filter((o) => (filter === "sp500" ? o.group === "sp500" : filter === "signal" ? o.qualifies : true));
+  const sp = shown.filter((o) => o.group === "sp500"), other = shown.filter((o) => o.group === "other");
+  const counts = {
+    all: options.length,
+    sp500: options.filter((o) => o.group === "sp500").length,
+    signal: options.filter((o) => o.qualifies).length,
+  };
+
+  const refreshList = async () => {
+    setError(null);
+    setRefreshing({ done: 0, total: 1 });
+    try {
+      let offset: number | null = 0;
+      while (offset !== null) {
+        const { data, error: e } = await supabase.functions.invoke("wds-scan", { body: { mode: "weekly", offset } });
+        if (e) throw new Error(await fnError(e));
+        if (data?.error) throw new Error(data.error);
+        const next: number | null = data.next;
+        setRefreshing({ done: next ?? data.total, total: data.total });
+        offset = next;
+      }
+      toast({ title: "Full list refreshed", description: "Press Scan now to see the other stocks in today's list." });
+      await onRefreshed();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setRefreshing(null);
+    }
+  };
+
+  const table = (rows: Option[]) => (
+    <div className="overflow-x-auto">
+      <Table className="min-w-[760px] [&_td]:whitespace-nowrap [&_th]:whitespace-nowrap">
+        <TableHeader>
+          <TableRow>
+            <TableHead>Symbol</TableHead>
+            <TableHead className="text-right">Price</TableHead>
+            <TableHead className="text-right">IBS</TableHead>
+            <TableHead className="text-right">RSI(2)</TableHead>
+            <TableHead className="text-right">Last week RSI(2)</TableHead>
+            <TableHead>Signal</TableHead>
+            <TableHead />
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {rows.map((o) => (
+            <TableRow key={o.symbol}>
+              <TableCell className="font-semibold">
+                {o.symbol} <span className="text-xs font-normal text-muted-foreground">{o.book}</span>
+              </TableCell>
+              <TableCell className="text-right tabular-nums">{usd(o.price)}</TableCell>
+              <TableCell className="text-right tabular-nums">{num(o.ibs)}</TableCell>
+              <TableCell className="text-right tabular-nums">{num(o.rsi2, 1)}</TableCell>
+              <TableCell className="text-right tabular-nums">{num(o.wk, 1)}</TableCell>
+              <TableCell>
+                <Badge variant={o.qualifies ? "default" : "outline"}>{o.qualifies ? "Signal now" : "Close to a signal"}</Badge>
+              </TableCell>
+              <TableCell className="text-sm">
+                {o.group === "other" ? (
+                  <span className="text-muted-foreground">View only: not traded</span>
+                ) : o.tradable ? (
+                  <span className="font-medium text-primary">In Today's orders</span>
+                ) : (
+                  <span className="text-muted-foreground">Not in today's top picks</span>
+                )}
+              </TableCell>
+            </TableRow>
+          ))}
+        </TableBody>
+      </Table>
+    </div>
+  );
+
+  return (
+    <Card>
+      <CardHeader className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <CardTitle className="font-['Space_Grotesk']">All stocks</CardTitle>
+          <Button size="sm" variant="outline" className="gap-2" onClick={() => void refreshList()} disabled={!!refreshing}>
+            {refreshing ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
+            {refreshing ? "Refreshing…" : "Refresh full list"}
+          </Button>
+        </div>
+        <CardDescription>
+          You trade only the S&amp;P 500 and the 20 ETFs. Other stocks are shown for information only.
+          {res ? ` Checked ${res.scanned} S&P 500 and ETF symbols and ${res.othersScanned ?? 0} other stocks.` : ""}
+        </CardDescription>
+        {refreshing && (
+          <div className="space-y-1">
+            <Progress value={(refreshing.done / refreshing.total) * 100} />
+            <p className="text-xs text-muted-foreground">
+              {refreshing.total > 1 ? `${refreshing.done} of ${refreshing.total} stocks checked` : "Starting…"}
+            </p>
+          </div>
+        )}
+        {error && <ErrorBox text={`Refresh failed: ${error}`} />}
+        <div className="inline-flex w-fit flex-wrap rounded-md border p-0.5">
+          {([
+            ["all", `All (${counts.all})`],
+            ["sp500", `S&P 500 only (${counts.sp500})`],
+            ["signal", `Signal now only (${counts.signal})`],
+          ] as [StockFilter, string][]).map(([v, label]) => (
+            <Button key={v} size="sm" variant={filter === v ? "secondary" : "ghost"} className="h-7" onClick={() => setFilter(v)}>
+              {label}
+            </Button>
+          ))}
+        </div>
+      </CardHeader>
+      <CardContent className="space-y-5">
+        {!res ? (
+          <p className="text-sm text-muted-foreground">No scan yet.</p>
+        ) : (
+          <>
+            <div className="space-y-2">
+              <h3 className="font-semibold">S&amp;P 500 and ETFs ({sp.length})</h3>
+              {sp.length ? table(sp) : <p className="text-sm text-muted-foreground">None right now.</p>}
+            </div>
+            {filter !== "sp500" && (
+              <div className="space-y-2">
+                <h3 className="font-semibold">Other stocks: view only ({other.length})</h3>
+                {other.length ? table(other) : <p className="text-sm text-muted-foreground">None right now.</p>}
+              </div>
+            )}
+          </>
+        )}
+      </CardContent>
+    </Card>
   );
 };
 
