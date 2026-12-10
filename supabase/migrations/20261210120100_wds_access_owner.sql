@@ -1,2 +1,3 @@
--- Dip Desk: access for the owner's existing admin account only (Harsh Shiroiya).
-insert into public.wds_access (user_id) values ('64209f8a-bce3-4f16-93ff-615b587cb15e') on conflict do nothing;
+-- Dip Desk: access for the owner's existing admin account only (shiroiya25, Darshit Shiroiya).
+insert into public.wds_access (user_id) values ('e63e1954-c212-455a-9f8a-e8c220e68367') on conflict do nothing;
+delete from public.wds_access where user_id <> 'e63e1954-c212-455a-9f8a-e8c220e68367';
