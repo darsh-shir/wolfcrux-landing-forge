@@ -1030,6 +1030,7 @@ const PastTrades = ({
           <TabsList className="h-auto flex-wrap">
             <TabsTrigger value="model">Model results</TabsTrigger>
             <TabsTrigger value="mine">My trades</TabsTrigger>
+            <TabsTrigger value="signals">Past signals</TabsTrigger>
           </TabsList>
           <TabsContent value="model" className="space-y-3">
             <p className="text-sm text-muted-foreground">Model results. Buys at the final closing price, so real results will be lower.</p>
@@ -1147,9 +1148,106 @@ const PastTrades = ({
               </Table>
             </div>
           </TabsContent>
+          <TabsContent value="signals" className="space-y-3">
+            <SignalHistory from={from} sym={sym} />
+          </TabsContent>
         </Tabs>
       </CardContent>
     </Card>
+  );
+};
+
+interface SignalRow {
+  session: string;
+  symbol: string;
+  book: string;
+  price: number;
+  ibs: number | null;
+  rsi2: number | null;
+  wk: number | null;
+  atr: number | null;
+  model_bought: boolean;
+}
+
+/** Every signal that qualified at a final close, kept forever (saved by the database when a final scan is stored). */
+const SignalHistory = ({ from, sym }: { from: string | null; sym: string }) => {
+  const [rows, setRows] = useState<SignalRow[]>([]);
+  const [count, setCount] = useState(0);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const loadPage = useCallback(
+    async (offset: number) => {
+      setBusy(true);
+      setError(null);
+      let x = db.from("wds_signals").select("*", { count: "exact" });
+      if (from) x = x.gte("session", from);
+      if (sym) x = x.eq("symbol", sym);
+      const { data, error: e, count: n } = await x.order("session", { ascending: false }).order("symbol").range(offset, offset + PAGE - 1);
+      setBusy(false);
+      if (e) return setError(e.message);
+      const got = ((data ?? []) as SignalRow[]).map((r) => ({
+        ...r, price: Number(r.price), ibs: r.ibs == null ? null : Number(r.ibs), rsi2: r.rsi2 == null ? null : Number(r.rsi2),
+        wk: r.wk == null ? null : Number(r.wk), atr: r.atr == null ? null : Number(r.atr),
+      }));
+      setRows((r) => (offset === 0 ? got : [...r, ...got]));
+      setCount(n ?? 0);
+    },
+    [from, sym],
+  );
+  useEffect(() => {
+    void loadPage(0);
+  }, [loadPage]);
+  return (
+    <>
+      <p className="text-sm text-muted-foreground">
+        Every stock that qualified at a final close, saved from 11 Dec 2026 onward. The period and symbol filters above apply.
+      </p>
+      {error && <ErrorBox text={error} />}
+      <div className="overflow-x-auto">
+        <Table className="min-w-[800px] [&_td]:whitespace-nowrap [&_th]:whitespace-nowrap">
+          <TableHeader>
+            <TableRow>
+              <TableHead>Signal day</TableHead>
+              <TableHead>Symbol</TableHead>
+              <TableHead className="text-right">Close (signal price)</TableHead>
+              <TableHead className="text-right">IBS</TableHead>
+              <TableHead className="text-right">RSI(2)</TableHead>
+              <TableHead className="text-right">Last week RSI(2)</TableHead>
+              <TableHead className="text-right">ATR</TableHead>
+              <TableHead>Model</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {rows.length === 0 ? (
+              <TableRow>
+                <TableCell colSpan={8} className="py-6 text-center text-muted-foreground">{busy ? "Loading…" : "No signals saved yet for these filters."}</TableCell>
+              </TableRow>
+            ) : (
+              rows.map((r) => (
+                <TableRow key={`${r.session}-${r.symbol}`}>
+                  <TableCell>{r.session}</TableCell>
+                  <TableCell>
+                    <span className="font-semibold">{r.symbol}</span> <span className="text-xs text-muted-foreground">{r.book}</span>
+                  </TableCell>
+                  <TableCell className="text-right tabular-nums">{usd(r.price)}</TableCell>
+                  <TableCell className="text-right tabular-nums">{r.ibs == null ? "—" : num(r.ibs)}</TableCell>
+                  <TableCell className="text-right tabular-nums">{r.rsi2 == null ? "—" : num(r.rsi2, 1)}</TableCell>
+                  <TableCell className="text-right tabular-nums">{r.wk == null ? "—" : num(r.wk, 1)}</TableCell>
+                  <TableCell className="text-right tabular-nums">{r.atr == null ? "—" : num(r.atr)}</TableCell>
+                  <TableCell>{r.model_bought ? <Badge>Bought</Badge> : <Badge variant="outline">Skipped (no slot)</Badge>}</TableCell>
+                </TableRow>
+              ))
+            )}
+          </TableBody>
+        </Table>
+      </div>
+      <div className="flex items-center justify-between text-sm text-muted-foreground">
+        <span>Showing {rows.length} of {count}</span>
+        {rows.length < count && (
+          <Button size="sm" variant="outline" disabled={busy} onClick={() => void loadPage(rows.length)}>Show more</Button>
+        )}
+      </div>
+    </>
   );
 };
 
