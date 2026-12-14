@@ -46,6 +46,15 @@ export const pct = (n: number | null | undefined, decimals = 2) =>
 export const num = (n: number | null | undefined, decimals = 2) =>
   n == null || !Number.isFinite(n) ? "—" : n.toFixed(decimals);
 /** Share count for an order ticket: 1,250 */
+/** Share volume, short: 1.2M, 850K. */
+export const vol = (n: number | null | undefined) =>
+  n == null || !Number.isFinite(n)
+    ? "—"
+    : n >= 1e6
+      ? `${(n / 1e6).toFixed(1)}M`
+      : n >= 1e3
+        ? `${Math.round(n / 1e3)}K`
+        : String(Math.round(n));
 export const shareCount = (n: number) => n.toLocaleString("en-US");
 
 export interface Summary {
@@ -91,3 +100,29 @@ export function periodStart(period: "30d" | "3m" | "12m" | "all"): string | null
 /** Calendar days between two YYYY-MM-DD dates. */
 export const daysBetween = (a: string, b: string) =>
   Math.round((Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / 86400000);
+
+const PROXY = "https://wolfcrux-market-proxy.pc-shiroiya25.workers.dev/?url=";
+export interface LiveQuote { price: number; high: number; low: number }
+/** Today's regular-session high, low and latest price from Yahoo 1-minute bars (same chart source as the scan). */
+export async function fetchLive(symbol: string): Promise<LiveQuote> {
+  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=1d&interval=1m`;
+  const r = await fetch(`${PROXY}${encodeURIComponent(url)}`, { cache: "no-store" });
+  if (!r.ok) throw new Error(`${symbol}: HTTP ${r.status}`);
+  const x = (await r.json())?.chart?.result?.[0];
+  const ts: number[] = x?.timestamp ?? [], q = x?.indicators?.quote?.[0], reg = x?.meta?.currentTradingPeriod?.regular;
+  if (!q || !ts.length) throw new Error(`${symbol}: no data`);
+  let high = -Infinity, low = Infinity, price: number | null = null;
+  ts.forEach((t, i) => {
+    if (reg && (t < reg.start || t >= reg.end)) return;
+    const h = q.high[i], l = q.low[i], c = q.close[i];
+    if (h != null) high = Math.max(high, h);
+    if (l != null) low = Math.min(low, l);
+    if (c != null) price = c;
+  });
+  if (price == null || !Number.isFinite(high) || !Number.isFinite(low)) throw new Error(`${symbol}: no bars today`);
+  return { price, high: Math.max(high, price), low: Math.min(low, price) };
+}
+
+/** h:mm:ss in New York time. */
+export const nyClock = (d: Date) =>
+  new Intl.DateTimeFormat("en-US", { timeZone: NY, hour: "numeric", minute: "2-digit", second: "2-digit" }).format(d);

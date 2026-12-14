@@ -11,6 +11,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { AmountInput } from "@/components/ui/amount-input";
 import { Progress } from "@/components/ui/progress";
+import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -19,7 +20,7 @@ import { useToast } from "@/hooks/use-toast";
 import { AlertTriangle, Copy, Loader2, Pencil, RefreshCw, Trash2 } from "lucide-react";
 import { R, exits, positionStatus, shares, type Candidate, type Option, type Row, type Trade } from "@/lib/wdsEngine";
 import {
-  COMMISSION, bothTimes, clockBoth, marketOpen, num, nyNow, pct, periodStart, shareCount, summarize, usd, type Summary,
+  COMMISSION, bothTimes, clockBoth, fetchLive, marketOpen, num, nyClock, nyNow, pct, periodStart, shareCount, summarize, usd, vol, type LiveQuote, type Summary,
 } from "@/lib/dipDesk";
 
 // The wds_ tables aren't in the generated types; use an untyped client for them.
@@ -87,7 +88,7 @@ const DipDesk = () => {
   const [access, setAccess] = useState<boolean | null>(null);
   const [now, setNow] = useState(() => new Date());
   useEffect(() => {
-    const t = setInterval(() => setNow(new Date()), 30000);
+    const t = setInterval(() => setNow(new Date()), 5000);
     return () => clearInterval(t);
   }, []);
 
@@ -218,6 +219,40 @@ const Desk = ({ userId, now, toast }: { userId: string; now: Date; toast: ToastF
   const sessionToday = !!res && res.session === t.date && !t.weekend;
   const oldData = !!scan && marketOpen(now) && now.getTime() - Date.parse(scan.scanned_at) > 20 * 60000;
 
+  // ---------- live prices, 3:30 to 4:00 pm New York: only the symbols already in Today's orders ----------
+  const [liveOn, setLiveOn] = useState(true);
+  const [live, setLive] = useState<{ at: Date; quotes: Map<string, LiveQuote> } | null>(null);
+  const [liveFailed, setLiveFailed] = useState(false);
+  const liveWindow = sessionToday && !t.weekend && t.hm >= 1530 && t.hm < 1600;
+  const liveSyms = useMemo(() => (res?.candidates ?? []).map((c) => c.symbol).join(","), [res]);
+  useEffect(() => {
+    if (!liveOn || !liveWindow || !liveSyms) return;
+    let stopped = false;
+    const tick = async () => {
+      const tt = nyNow(new Date());
+      if (tt.hm < 1530 || tt.hm >= 1600) return;
+      const syms = liveSyms.split(",");
+      const got = await Promise.allSettled(syms.map((s) => fetchLive(s)));
+      if (stopped) return;
+      const allOk = got.every((g) => g.status === "fulfilled");
+      // a symbol that fails keeps its last good numbers; the time shown is the last fully good update
+      setLive((prev) => {
+        const quotes = new Map(prev?.quotes ?? []);
+        got.forEach((g, i) => g.status === "fulfilled" && quotes.set(syms[i], g.value));
+        const at = allOk ? new Date() : prev?.at ?? null;
+        return at ? { at, quotes } : prev;
+      });
+      setLiveFailed(!allOk);
+    };
+    void tick();
+    const id = setInterval(() => void tick(), 15000);
+    return () => {
+      stopped = true;
+      clearInterval(id);
+    };
+  }, [liveOn, liveWindow, liveSyms]);
+  const liveQuotes = liveOn && liveWindow ? live?.quotes ?? null : null;
+
   const orders = useMemo(() => {
     if (!res) return { rows: [], skipped: [] as { symbol: string; why: string }[] };
     const closed = t.hm >= 1600;
@@ -227,10 +262,17 @@ const Desk = ({ userId, now, toast }: { userId: string; now: Date; toast: ToastF
     let cash = account != null ? account - invested : 0;
     let slots = R.slots - open.length;
     const skipped: { symbol: string; why: string }[] = [];
-    const rows = res.candidates.flatMap((c) => {
+    const rows = res.candidates.flatMap((c0) => {
+      // live: same IBS / limit formulas as the engine, from today's high, low and latest price
+      const q = liveQuotes?.get(c0.symbol);
+      let c = c0;
+      if (q && q.high > q.low) {
+        const line = c0.book === "ETF" ? R.ibsEtf : R.ibsStock, ibs = (q.price - q.low) / (q.high - q.low);
+        c = { ...c0, price: q.price, ibs, limit: Math.floor((q.low + line * (q.high - q.low)) * 100) / 100, qualifies: ibs < line };
+      }
       if (held.has(c.symbol)) return (skipped.push({ symbol: c.symbol, why: "you hold it" }), []);
       if (soldToday.has(c.symbol)) return (skipped.push({ symbol: c.symbol, why: "sold today" }), []);
-      const e = exits(c.limit, c.atr);
+      const e = exits(c.limit, c.atr, res.session);
       // after 4 pm a row that didn't qualify is not a trade: no order, no sizing
       if (closed && !c.qualifies) return [{ c, qty: null as number | null, room: true, dead: true, ...e }];
       if (account == null) return [{ c, qty: null as number | null, room: true, dead: false, ...e }];
@@ -241,15 +283,22 @@ const Desk = ({ userId, now, toast }: { userId: string; now: Date; toast: ToastF
       return [{ c, qty, room: true, dead: false, ...e }];
     });
     return { rows, skipped };
-  }, [res, open, positions, account, t.date, t.hm]);
+  }, [res, open, positions, account, t.date, t.hm, liveQuotes]);
 
+  // order window by New York time: limit-on-close until 3:50, nothing 3:50-3:54, plain limit day order 3:55-3:59
+  const phase: "early" | "loc" | "wait" | "limit" | "closed" =
+    t.hm < 1530 ? "early" : t.hm < 1550 ? "loc" : t.hm < 1555 ? "wait" : t.hm < 1600 ? "limit" : "closed";
   const status = !sessionToday
     ? "The market is closed today (weekend or holiday), or today's session hasn't started. No limit-on-close orders yet."
-    : t.hm < 1530
+    : phase === "early"
       ? "Early look. Scan again at 3:30 pm."
-      : t.hm <= 1545
-        ? "Place these limit-on-close orders now."
-        : "Too late for new orders today.";
+      : phase === "loc"
+        ? "Place LIMIT-ON-CLOSE orders now (deadline 3:50 pm)"
+        : phase === "wait"
+          ? "Limit-on-close deadline passed. Wait for 3:55 pm."
+          : phase === "limit"
+            ? "Buy now with a plain LIMIT day order, only on rows marked Signal now"
+            : "Too late for new orders today.";
 
   const copy = async (text: string) => {
     try {
@@ -350,6 +399,30 @@ const Desk = ({ userId, now, toast }: { userId: string; now: Date; toast: ToastF
         <CardHeader>
           <CardTitle className="font-['Space_Grotesk']">Today's orders</CardTitle>
           <CardDescription className="font-medium text-foreground">{status}</CardDescription>
+          {sessionToday && (
+            <div className="flex flex-wrap items-center gap-3 text-sm">
+              <label className="flex items-center gap-2">
+                <Switch checked={liveOn} onCheckedChange={setLiveOn} aria-label="Live prices" />
+                Live
+              </label>
+              {liveOn && liveWindow && live && !liveFailed && (
+                <span className="flex items-center gap-2 text-green-700 dark:text-green-400">
+                  <span className="relative flex h-2.5 w-2.5">
+                    <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-green-500 opacity-75" />
+                    <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-green-500" />
+                  </span>
+                  Live, updated {nyClock(live.at)}
+                </span>
+              )}
+              {liveOn && liveWindow && liveFailed && (
+                <span className="text-amber-700 dark:text-amber-400">Live update failed, last good at {live ? nyClock(live.at) : "—"}</span>
+              )}
+              {liveOn && liveWindow && !live && !liveFailed && <span className="text-muted-foreground">Live: loading…</span>}
+              {(!liveWindow || !liveOn) && (
+                <span className="text-muted-foreground">Prices update by themselves from 3:30 to 4:00 pm New York time.</span>
+              )}
+            </div>
+          )}
           <p className="text-sm text-muted-foreground">
             Use <strong className="text-foreground">limit-on-close</strong> orders at the limit price shown, never market-on-close. The limit only fills if the
             close is low enough in the day's range, so "Close to a signal" rows buy only if they turn into real signals by the close.
@@ -371,6 +444,7 @@ const Desk = ({ userId, now, toast }: { userId: string; now: Date; toast: ToastF
                       <TableRow>
                         <TableHead>Symbol</TableHead>
                         <TableHead className="text-right">Price now</TableHead>
+                        <TableHead className="text-right">Avg volume</TableHead>
                         <TableHead className="text-right">IBS</TableHead>
                         <TableHead className="text-right">RSI(2)</TableHead>
                         <TableHead className="text-right">Last week RSI(2)</TableHead>
@@ -385,7 +459,12 @@ const Desk = ({ userId, now, toast }: { userId: string; now: Date; toast: ToastF
                     </TableHeader>
                     <TableBody>
                       {orders.rows.map(({ c, qty, room, dead, target, stop }) => {
-                        const ticket = qty && !dead ? `BUY ${shareCount(qty)} ${c.symbol}, limit-on-close at $${c.limit.toFixed(2)}` : "";
+                        const lim = `$${c.limit.toFixed(2)}`;
+                        const ticket = !qty || dead || phase === "wait" || (phase === "limit" && !c.qualifies)
+                          ? ""
+                          : phase === "limit"
+                            ? `BUY ${shareCount(qty)} ${c.symbol}, limit ${lim}, day order`
+                            : `BUY ${shareCount(qty)} ${c.symbol}, limit-on-close at ${lim}`;
                         return (
                           <TableRow key={c.symbol}>
                             <TableCell>
@@ -396,6 +475,7 @@ const Desk = ({ userId, now, toast }: { userId: string; now: Date; toast: ToastF
                               </div>
                             </TableCell>
                             <TableCell className="text-right tabular-nums">{usd(c.price)}</TableCell>
+                            <TableCell className="text-right tabular-nums">{vol(c.adv)}</TableCell>
                             <TableCell className="text-right tabular-nums">{num(c.ibs)}</TableCell>
                             <TableCell className="text-right tabular-nums">{num(c.rsi2, 1)}</TableCell>
                             <TableCell className="text-right tabular-nums">{num(c.wk, 1)}</TableCell>
@@ -520,6 +600,7 @@ const Desk = ({ userId, now, toast }: { userId: string; now: Date; toast: ToastF
                     <TableHead className="text-right">Profit / loss</TableHead>
                     <TableHead className="text-right">Target sell price</TableHead>
                     <TableHead className="text-right">Stop price</TableHead>
+                    <TableHead className="text-right">Interest so far</TableHead>
                     <TableHead>Action</TableHead>
                     <TableHead />
                   </TableRow>
@@ -528,7 +609,7 @@ const Desk = ({ userId, now, toast }: { userId: string; now: Date; toast: ToastF
                   {open.map((p) => {
                     const rows = states.get(p.symbol);
                     const st = rows ? positionStatus(rows, p.bought, p.entry_price, p.atr) : null;
-                    const e = st ?? exits(p.entry_price, p.atr);
+                    const e = st ?? exits(p.entry_price, p.atr, p.bought);
                     const pl = st ? (st.price - p.entry_price) * p.shares : null;
                     const alert = st && st.action !== "Hold";
                     return (
@@ -544,6 +625,7 @@ const Desk = ({ userId, now, toast }: { userId: string; now: Date; toast: ToastF
                         </TableCell>
                         <TableCell className="text-right font-semibold tabular-nums">{usd(e.target)}</TableCell>
                         <TableCell className="text-right tabular-nums">{usd(e.stop)}</TableCell>
+                        <TableCell className="text-right tabular-nums">{st ? usd(st.interest * p.shares) : "—"}</TableCell>
                         <TableCell className={alert ? "font-semibold text-amber-700 dark:text-amber-400" : ""}>
                           {st ? st.action : "No price data yet. Scan to update."}
                         </TableCell>
@@ -605,9 +687,9 @@ const Desk = ({ userId, now, toast }: { userId: string; now: Date; toast: ToastF
                 </Field>
                 {Number(form.price) > 0 && Number(form.atr) > 0 && (
                   <div className="text-xs text-muted-foreground">
-                    Target {usd(exits(Number(form.price), Number(form.atr)).target)}
+                    Target {usd(exits(Number(form.price), Number(form.atr), form.date || undefined).target)}
                     <br />
-                    Stop {usd(exits(Number(form.price), Number(form.atr)).stop)}
+                    Stop {usd(exits(Number(form.price), Number(form.atr), form.date || undefined).stop)}
                   </div>
                 )}
               </div>
@@ -727,14 +809,17 @@ const AllStocks = ({ res, onRefreshed, toast }: { res: ScanResult | undefined; o
 
   const table = (rows: Option[]) => (
     <div className="overflow-x-auto">
-      <Table className="min-w-[760px] [&_td]:whitespace-nowrap [&_th]:whitespace-nowrap">
+      <Table className="min-w-[1000px] [&_td]:whitespace-nowrap [&_th]:whitespace-nowrap">
         <TableHeader>
           <TableRow>
             <TableHead>Symbol</TableHead>
             <TableHead className="text-right">Price</TableHead>
+            <TableHead className="text-right">Avg volume</TableHead>
             <TableHead className="text-right">IBS</TableHead>
             <TableHead className="text-right">RSI(2)</TableHead>
             <TableHead className="text-right">Last week RSI(2)</TableHead>
+            <TableHead className="text-right">Target</TableHead>
+            <TableHead className="text-right">Stop</TableHead>
             <TableHead>Signal</TableHead>
             <TableHead />
           </TableRow>
@@ -746,9 +831,12 @@ const AllStocks = ({ res, onRefreshed, toast }: { res: ScanResult | undefined; o
                 {o.symbol} <span className="text-xs font-normal text-muted-foreground">{o.book}</span>
               </TableCell>
               <TableCell className="text-right tabular-nums">{usd(o.price)}</TableCell>
+              <TableCell className="text-right tabular-nums">{vol(o.adv)}</TableCell>
               <TableCell className="text-right tabular-nums">{num(o.ibs)}</TableCell>
               <TableCell className="text-right tabular-nums">{num(o.rsi2, 1)}</TableCell>
               <TableCell className="text-right tabular-nums">{num(o.wk, 1)}</TableCell>
+              <TableCell className="text-right tabular-nums text-green-600">{usd(o.target)}</TableCell>
+              <TableCell className="text-right tabular-nums text-red-600">{usd(o.stop)}</TableCell>
               <TableCell>
                 <Badge variant={o.qualifies ? "default" : "outline"}>{o.qualifies ? "Signal now" : "Close to a signal"}</Badge>
               </TableCell>
@@ -815,6 +903,10 @@ const AllStocks = ({ res, onRefreshed, toast }: { res: ScanResult | undefined; o
             {filter !== "sp500" && (
               <div className="space-y-2">
                 <h3 className="font-semibold">Other stocks: view only ({other.length})</h3>
+                <p className="text-sm text-muted-foreground">
+                  Not part of the tested strategy. If you buy one, use this target and stop, move the sell limit up every morning (interest), and sell
+                  at the close on day 20.
+                </p>
                 {other.length ? table(other) : <p className="text-sm text-muted-foreground">None right now.</p>}
               </div>
             )}

@@ -1,6 +1,6 @@
 // Supabase edge function "wds-scan". POST {mode:"batch",offset} | {mode:"finish"} | {mode:"weekly",offset} | {mode:"auto"} (cron).
 import { createClient } from "npm:@supabase/supabase-js@2";
-import { indicators, runScan, ETFS, type Bar, type SymState } from "../_shared/wdsEngine.ts";
+import { indicators, runScan, ETFS, R, type Bar, type SymState } from "../_shared/wdsEngine.ts";
 import { STOCKS } from "../_shared/wdsUniverse.ts";
 const ALL = [...ETFS, ...STOCKS.filter((s) => !ETFS.includes(s))], SIZE = 65, KEEP = 60;
 const URL_ = Deno.env.get("SUPABASE_URL")!, SERVICE = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!, CRON = Deno.env.get("WDS_CRON_SECRET") ?? "";
@@ -28,9 +28,9 @@ async function others(all: boolean): Promise<string[]> {
 async function weekly(offset: number) {
   const list = await others(true), syms = list.slice(offset, offset + SIZE), rows: unknown[] = []; let k = 0; const weekend = ny().weekend;
   await Promise.all(Array.from({ length: 10 }, async () => { while (k < syms.length) { const s = syms[k++], b = await bars(s); if (b.length < 220) continue;
-    const last = b[b.length - 1], dv = b.slice(-60).map((x) => x.c * x.v).sort((x, y) => x - y)[30]; let x: Bar[] = b;
+    const last = b[b.length - 1], dv = b.slice(-60).map((x) => x.c * x.v).sort((x, y) => x - y)[30], adv = b.slice(-50).reduce((t, x) => t + x.v, 0) / Math.min(50, b.length); let x: Bar[] = b;
     if (weekend) { const n = new Date(last.d + "T00:00:00Z"); n.setUTCDate(n.getUTCDate() + 8 - (n.getUTCDay() || 7)); x = [...b, { ...last, d: n.toISOString().slice(0, 10) }]; }
-    const r = indicators(x).at(-1)!; rows.push({ symbol: s, eligible: r.wk !== null && r.wk < 15 && r.sma200 !== null && last.c > r.sma200 * 0.97 && last.c >= 5 && dv >= 1e6, checked_at: new Date().toISOString() }); } }));
+    const r = indicators(x).at(-1)!; rows.push({ symbol: s, eligible: r.wk !== null && r.wk < 15 && r.sma200 !== null && last.c > r.sma200 * 0.97 && last.c >= 5 && dv >= 1e6 && adv >= R.minAdv, checked_at: new Date().toISOString() }); } }));
   if (rows.length) { const { error } = await db.from("wds_extra").upsert(rows); if (error) throw error; }
   const next = offset + SIZE; return { next: next < list.length ? next : null, total: list.length, loaded: rows.length };
 }
