@@ -138,7 +138,6 @@ const Desk = ({ userId, now, toast }: { userId: string; now: Date; toast: ToastF
   const [scan, setScan] = useState<{ result: ScanResult; scanned_at: string } | null>(null);
   const [positions, setPositions] = useState<Position[]>([]);
   const [states, setStates] = useState<Map<string, Row[]>>(new Map());
-  const [spyDays, setSpyDays] = useState<string[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [scanning, setScanning] = useState<{ done: number; total: number } | null>(null);
   const [scanError, setScanError] = useState<string | null>(null);
@@ -167,13 +166,12 @@ const Desk = ({ userId, now, toast }: { userId: string; now: Date; toast: ToastF
       ...x, entry_price: Number(x.entry_price), atr: Number(x.atr), sell_price: x.sell_price == null ? null : Number(x.sell_price),
     }));
     setPositions(pos);
-    // SPY gives the session dates, so the page knows which session came before the scan's.
-    const syms = [...new Set([...pos.filter((x) => !x.sold).map((x) => x.symbol), "SPY"])];
-    const { data, error } = await db.from("wds_state").select("symbol, rows").in("symbol", syms);
-    if (error) setLoadError(error.message);
-    const m = new Map((data ?? []).map((r: { symbol: string; rows: Row[] }) => [r.symbol, r.rows]));
-    setSpyDays((m.get("SPY") ?? []).map((r) => r.d));
-    setStates(m);
+    const syms = [...new Set(pos.filter((x) => !x.sold).map((x) => x.symbol))];
+    if (syms.length) {
+      const { data, error } = await db.from("wds_state").select("symbol, rows").in("symbol", syms);
+      if (error) setLoadError(error.message);
+      setStates(new Map((data ?? []).map((r: { symbol: string; rows: Row[] }) => [r.symbol, r.rows])));
+    } else setStates(new Map());
   }, [userId]);
   useEffect(() => {
     void load();
@@ -220,56 +218,30 @@ const Desk = ({ userId, now, toast }: { userId: string; now: Date; toast: ToastF
   const sessionToday = !!res && res.session === t.date && !t.weekend;
   const oldData = !!scan && marketOpen(now) && now.getTime() - Date.parse(scan.scanned_at) > 20 * 60000;
 
-  // Signals that qualified at the last final close (the model's buys that day). They stay buyable
-  // pre-market and during the next session, at or below the signal price, until that session closes.
-  const lastSignals = useMemo(() => {
-    if (!res) return null;
-    let day: string | null = null;
-    if (!res.preliminary) {
-      if (t.date === res.session ? t.hm >= 1600 : t.weekend || t.hm < 1600) day = res.session;
-    } else if (res.session === t.date && t.hm < 1600) {
-      const i = spyDays.indexOf(res.session);
-      day = i > 0 ? spyDays[i - 1] : null;
-    }
-    if (!day) return null;
-    const list = res.open.filter((x) => x.bought === day);
-    const conf = new Map((res.preliminary ? [] : res.confirmed).map((c) => [c.symbol, c]));
-    return { day, list: list.map((x) => ({ symbol: x.symbol, book: x.book, limit: x.buy, atr: x.atr, ibs: conf.get(x.symbol)?.ibs ?? null, rsi2: conf.get(x.symbol)?.rsi2 ?? null, now: x.sell })) };
-  }, [res, spyDays, t.date, t.hm, t.weekend]);
-
   const orders = useMemo(() => {
-    const empty = { rows: [], skipped: [] as { symbol: string; why: string }[], last: [] };
-    if (!res) return empty;
+    if (!res) return { rows: [], skipped: [] as { symbol: string; why: string }[] };
+    const closed = t.hm >= 1600;
     const held = new Set(open.map((p) => p.symbol));
     const soldToday = new Set(positions.filter((p) => p.sold === t.date).map((p) => p.symbol));
     const invested = open.reduce((s, p) => s + p.entry_price * p.shares, 0);
     let cash = account != null ? account - invested : 0;
     let slots = R.slots - open.length;
     const skipped: { symbol: string; why: string }[] = [];
-    // last session's signals come first: they qualified before today's
-    const last = (lastSignals?.list ?? []).flatMap((x) => {
-      if (held.has(x.symbol) || soldToday.has(x.symbol)) return [];
-      const e = exits(x.limit, x.atr);
-      if (account == null) return [{ x, qty: null as number | null, room: true, ...e }];
-      const qty = slots > 0 && cash > 0 ? shares(account, x.limit, x.atr, cash) : 0;
-      if (qty <= 0) return [{ x, qty: 0, room: false, ...e }];
-      cash -= qty * x.limit;
-      slots -= 1;
-      return [{ x, qty, room: true, ...e }];
-    });
     const rows = res.candidates.flatMap((c) => {
       if (held.has(c.symbol)) return (skipped.push({ symbol: c.symbol, why: "you hold it" }), []);
       if (soldToday.has(c.symbol)) return (skipped.push({ symbol: c.symbol, why: "sold today" }), []);
       const e = exits(c.limit, c.atr);
-      if (account == null) return [{ c, qty: null as number | null, room: true, ...e }];
+      // after 4 pm a row that didn't qualify is not a trade: no order, no sizing
+      if (closed && !c.qualifies) return [{ c, qty: null as number | null, room: true, dead: true, ...e }];
+      if (account == null) return [{ c, qty: null as number | null, room: true, dead: false, ...e }];
       const qty = slots > 0 && cash > 0 ? shares(account, c.limit, c.atr, cash) : 0;
-      if (qty <= 0) return [{ c, qty: 0, room: false, ...e }];
+      if (qty <= 0) return [{ c, qty: 0, room: false, dead: false, ...e }];
       cash -= qty * c.limit;
       slots -= 1;
-      return [{ c, qty, room: true, ...e }];
+      return [{ c, qty, room: true, dead: false, ...e }];
     });
-    return { rows, skipped, last };
-  }, [res, open, positions, account, t.date, lastSignals]);
+    return { rows, skipped };
+  }, [res, open, positions, account, t.date, t.hm]);
 
   const status = !sessionToday
     ? "The market is closed today (weekend or holiday), or today's session hasn't started. No limit-on-close orders yet."
@@ -338,7 +310,7 @@ const Desk = ({ userId, now, toast }: { userId: string; now: Date; toast: ToastF
           <div className="flex flex-wrap items-end gap-2">
             <div className="space-y-1">
               <Label htmlFor="acct">Account size ($)</Label>
-              <AmountInput id="acct" value={accountInput} onValueChange={setAccountInput} allowDecimal={false} className="w-44" placeholder="e.g. 1000000" />
+              <AmountInput id="acct" grouping="us" value={accountInput} onValueChange={setAccountInput} allowDecimal={false} className="w-44" placeholder="e.g. 1000000" />
             </div>
             <Button variant="outline" onClick={() => void saveAccount()} disabled={!accountInput || Number(accountInput) === account}>
               Save
@@ -378,6 +350,10 @@ const Desk = ({ userId, now, toast }: { userId: string; now: Date; toast: ToastF
         <CardHeader>
           <CardTitle className="font-['Space_Grotesk']">Today's orders</CardTitle>
           <CardDescription className="font-medium text-foreground">{status}</CardDescription>
+          <p className="text-sm text-muted-foreground">
+            Use <strong className="text-foreground">limit-on-close</strong> orders at the limit price shown, never market-on-close. The limit only fills if the
+            close is low enough in the day's range, so "Close to a signal" rows buy only if they turn into real signals by the close.
+          </p>
         </CardHeader>
         <CardContent className="space-y-3">
           {!res ? (
@@ -408,14 +384,14 @@ const Desk = ({ userId, now, toast }: { userId: string; now: Date; toast: ToastF
                       </TableRow>
                     </TableHeader>
                     <TableBody>
-                      {orders.rows.map(({ c, qty, room, target, stop }) => {
-                        const ticket = qty ? `BUY ${shareCount(qty)} ${c.symbol}, limit-on-close at $${c.limit.toFixed(2)}` : "";
+                      {orders.rows.map(({ c, qty, room, dead, target, stop }) => {
+                        const ticket = qty && !dead ? `BUY ${shareCount(qty)} ${c.symbol}, limit-on-close at $${c.limit.toFixed(2)}` : "";
                         return (
                           <TableRow key={c.symbol}>
                             <TableCell>
                               <div className="font-semibold">{c.symbol}</div>
                               <div className="flex flex-wrap items-center gap-1">
-                                <Badge variant={c.qualifies ? "default" : "outline"}>{c.qualifies ? "Signal now" : "Close to a signal"}</Badge>
+                                <Badge variant={c.qualifies ? "default" : "outline"}>{c.qualifies ? "Signal now" : dead ? "Didn't qualify" : "Close to a signal"}</Badge>
                                 <span className="text-xs text-muted-foreground">{c.book}</span>
                               </div>
                             </TableCell>
@@ -424,7 +400,9 @@ const Desk = ({ userId, now, toast }: { userId: string; now: Date; toast: ToastF
                             <TableCell className="text-right tabular-nums">{num(c.rsi2, 1)}</TableCell>
                             <TableCell className="text-right tabular-nums">{num(c.wk, 1)}</TableCell>
                             <TableCell className="text-right font-semibold tabular-nums">{usd(c.limit)}</TableCell>
-                            {!room ? (
+                            {dead ? (
+                              <TableCell colSpan={2} className="text-right text-muted-foreground">—</TableCell>
+                            ) : !room ? (
                               <TableCell colSpan={2} className="text-right text-muted-foreground">No room</TableCell>
                             ) : (
                               <>
@@ -434,6 +412,10 @@ const Desk = ({ userId, now, toast }: { userId: string; now: Date; toast: ToastF
                             )}
                             <TableCell className="text-right tabular-nums text-green-600">{usd(target)}</TableCell>
                             <TableCell className="text-right tabular-nums text-red-600">{usd(stop)}</TableCell>
+                            {dead ? (
+                              <TableCell colSpan={2} className="text-sm font-medium text-muted-foreground">Didn't qualify at the close</TableCell>
+                            ) : (
+                            <>
                             <TableCell>
                               {ticket ? (
                                 <div className="flex items-center gap-1">
@@ -459,6 +441,8 @@ const Desk = ({ userId, now, toast }: { userId: string; now: Date; toast: ToastF
                                 I bought this
                               </Button>
                             </TableCell>
+                            </>
+                            )}
                           </TableRow>
                         );
                       })}
@@ -469,108 +453,36 @@ const Desk = ({ userId, now, toast }: { userId: string; now: Date; toast: ToastF
               {orders.skipped.length > 0 && (
                 <p className="text-xs text-muted-foreground">Skipped: {orders.skipped.map((s) => `${s.symbol} (${s.why})`).join(", ")}</p>
               )}
-            </>
-          )}
-          {res && lastSignals && (
-            <div className="space-y-2 rounded-md border p-3">
-              <p className="text-sm font-medium">
-                Signals from the {lastSignals.day} close: {lastSignals.list.length ? lastSignals.list.map((x) => x.symbol).join(", ") : "none"}.
-              </p>
-              {!res.preliminary && lastSignals.day === res.session && res.candidates.some((c) => !c.qualifies) && (
-                <p className="text-xs text-muted-foreground">
-                  Close but didn't qualify at the close (not a trade):{" "}
-                  {res.candidates
-                    .filter((c) => !c.qualifies)
-                    .map((c) => `${c.symbol} (IBS ${num(c.ibs)}, needed below ${c.book === "ETF" ? R.ibsEtf : R.ibsStock})`)
-                    .join(" · ")}
-                </p>
-              )}
-              {lastSignals.list.length > 0 && (
-                <>
-                  <p className="text-sm text-muted-foreground">
-                    The model bought these at the {lastSignals.day} close. If you missed the close, you can still buy pre-market or during the next
-                    session, but only at or below the signal price. If it trades above, skip it. Not valid after the next session's 4 pm close.
-                  </p>
-                  {orders.last.length > 0 && (
-                    <div className="overflow-x-auto">
-                      <Table className="min-w-[1000px] [&_td]:whitespace-nowrap [&_th]:whitespace-nowrap">
-                        <TableHeader>
-                          <TableRow>
-                            <TableHead>Symbol</TableHead>
-                            <TableHead className="text-right">Signal price (max buy)</TableHead>
-                            <TableHead className="text-right">IBS</TableHead>
-                            <TableHead className="text-right">RSI(2)</TableHead>
-                            <TableHead className="text-right">Shares</TableHead>
-                            <TableHead className="text-right">Dollars needed</TableHead>
-                            <TableHead className="text-right">Est. target</TableHead>
-                            <TableHead className="text-right">Est. stop</TableHead>
-                            <TableHead>Order to copy</TableHead>
-                            <TableHead />
-                          </TableRow>
-                        </TableHeader>
-                        <TableBody>
-                          {orders.last.map(({ x, qty, room, target, stop }) => {
-                            const ticket = qty ? `BUY ${shareCount(qty)} ${x.symbol}, limit $${x.limit.toFixed(2)}, pre-market allowed, day order` : "";
-                            return (
-                              <TableRow key={x.symbol}>
-                                <TableCell>
-                                  <div className="font-semibold">{x.symbol}</div>
-                                  <div className="flex flex-wrap items-center gap-1">
-                                    <Badge>Qualified {lastSignals.day}</Badge>
-                                    <span className="text-xs text-muted-foreground">{x.book}</span>
-                                  </div>
-                                </TableCell>
-                                <TableCell className="text-right font-semibold tabular-nums">{usd(x.limit)}</TableCell>
-                                <TableCell className="text-right tabular-nums">{x.ibs == null ? "—" : num(x.ibs)}</TableCell>
-                                <TableCell className="text-right tabular-nums">{x.rsi2 == null ? "—" : num(x.rsi2, 1)}</TableCell>
-                                {!room ? (
-                                  <TableCell colSpan={2} className="text-right text-muted-foreground">No room</TableCell>
-                                ) : (
-                                  <>
-                                    <TableCell className="text-right font-semibold tabular-nums">{qty == null ? "—" : shareCount(qty)}</TableCell>
-                                    <TableCell className="text-right tabular-nums">{qty == null ? "—" : usd(qty * x.limit)}</TableCell>
-                                  </>
-                                )}
-                                <TableCell className="text-right tabular-nums text-green-600">{usd(target)}</TableCell>
-                                <TableCell className="text-right tabular-nums text-red-600">{usd(stop)}</TableCell>
-                                <TableCell>
-                                  {ticket ? (
-                                    <div className="flex items-center gap-1">
-                                      <code className="whitespace-nowrap rounded bg-muted px-1.5 py-0.5 text-xs">{ticket}</code>
-                                      <Button size="icon" variant="ghost" className="h-7 w-7" onClick={() => void copy(ticket)} aria-label={`Copy order for ${x.symbol}`}>
-                                        <Copy className="h-3.5 w-3.5" />
-                                      </Button>
-                                    </div>
-                                  ) : (
-                                    <span className="text-xs text-muted-foreground">—</span>
-                                  )}
-                                </TableCell>
-                                <TableCell>
-                                  <Button
-                                    size="sm"
-                                    variant="outline"
-                                    onClick={() =>
-                                      setForm({
-                                        mode: "buy", symbol: x.symbol, price: x.limit.toFixed(2), shares: qty ? String(qty) : "", date: lastSignals.day, atr: String(Number(x.atr.toFixed(4))),
-                                      })
-                                    }
-                                  >
-                                    I bought this
-                                  </Button>
-                                </TableCell>
-                              </TableRow>
-                            );
-                          })}
-                        </TableBody>
-                      </Table>
+              {t.hm >= 1600 && !res.preliminary && (
+                <div className="space-y-2 rounded-md border p-3">
+                  <p className="text-sm font-medium">Signals at the final close, for the record. Don't buy these the next morning.</p>
+                  {res.confirmed.length === 0 ? (
+                    <p className="text-sm text-muted-foreground">None.</p>
+                  ) : (
+                    <div className="flex flex-wrap gap-2">
+                      {res.confirmed.map((c) => (
+                        <div key={c.symbol} className="flex items-center gap-2 rounded-md bg-muted px-2 py-1 text-sm">
+                          <span>
+                            {c.symbol} (close {usd(c.price)}, IBS {num(c.ibs)}, RSI(2) {num(c.rsi2, 1)})
+                          </span>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            className="h-7"
+                            onClick={() =>
+                              setForm({ mode: "buy", symbol: c.symbol, price: c.price.toFixed(2), shares: "", date: res.session, atr: String(Number(c.atr.toFixed(4))) })
+                            }
+                          >
+                            I bought this
+                          </Button>
+                        </div>
+                      ))}
                     </div>
                   )}
-                  <p className="text-xs text-muted-foreground">
-                    Enter your real fill price when you record it. The buy date is set to the signal day so the day count and exits match the model.
-                  </p>
-                </>
+                  <p className="text-xs text-muted-foreground">Only for buys filled at the close. Enter your real fill price and shares.</p>
+                </div>
               )}
-            </div>
+            </>
           )}
           {res && res.stale.length > 0 && (
             <p className="text-xs text-muted-foreground">Not on today's session: {res.stale.join(", ")}</p>

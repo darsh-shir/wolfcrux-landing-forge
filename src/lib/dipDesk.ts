@@ -1,5 +1,4 @@
 // Helpers for the Dip Desk page (times, money, summaries). The trading rules live in wdsEngine.ts.
-import { formatIndian } from "@/lib/utils";
 
 export const NY = "America/New_York";
 export const IST = "Asia/Kolkata";
@@ -39,7 +38,9 @@ export const bothTimes = (iso: string | Date) => {
 export const clockBoth = (d: Date = new Date()) => `${timeIn(d, NY, false)} New York · ${timeIn(d, IST, false)} India`;
 
 export const usd = (n: number | null | undefined, decimals = 2) =>
-  n == null || !Number.isFinite(n) ? "—" : `${n < 0 ? "-" : ""}$${formatIndian(Math.abs(n), decimals)}`;
+  n == null || !Number.isFinite(n)
+    ? "—"
+    : `${n < 0 ? "-" : ""}$${Math.abs(n).toLocaleString("en-US", { minimumFractionDigits: decimals, maximumFractionDigits: decimals })}`;
 export const pct = (n: number | null | undefined, decimals = 2) =>
   n == null || !Number.isFinite(n) ? "—" : `${n > 0 ? "+" : ""}${(n * 100).toFixed(decimals)}%`;
 export const num = (n: number | null | undefined, decimals = 2) =>

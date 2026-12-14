@@ -23,6 +23,17 @@ export const groupIndian = (raw: string): string => {
   return (neg ? "-" : "") + out + dec;
 };
 
+/** "-1234567.5" → "-1,234,567.5" (US grouping; keeps a trailing "." or decimals while typing). */
+export const groupUS = (raw: string): string => {
+  if (raw === "" || raw === "-") return raw;
+  const neg = raw.startsWith("-");
+  const body = neg ? raw.slice(1) : raw;
+  const [int, ...rest] = body.split(".");
+  const dec = rest.length ? "." + rest.join("") : "";
+  const digits = int.replace(/^0+(?=\d)/, "").replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  return (neg ? "-" : "") + digits + dec;
+};
+
 /** Keep only what a number can contain. */
 const clean = (text: string, allowNegative: boolean, allowDecimal: boolean) => {
   let s = text.replace(/[^\d.-]/g, "");
@@ -43,6 +54,8 @@ type Props = Omit<React.InputHTMLAttributes<HTMLInputElement>, "value" | "onChan
   onValueChange: (raw: string) => void;
   allowNegative?: boolean;
   allowDecimal?: boolean;
+  /** Comma style: Indian (24,48,654, the default) or US (2,448,654). */
+  grouping?: "indian" | "us";
 };
 
 /**
@@ -50,7 +63,7 @@ type Props = Omit<React.InputHTMLAttributes<HTMLInputElement>, "value" | "onChan
  * The value going in and out has no commas, so callers use Number(raw) as before.
  */
 export const AmountInput = React.forwardRef<HTMLInputElement, Props>(
-  ({ value, onValueChange, allowNegative = false, allowDecimal = true, ...rest }, ref) => {
+  ({ value, onValueChange, allowNegative = false, allowDecimal = true, grouping = "indian", ...rest }, ref) => {
     const inner = React.useRef<HTMLInputElement | null>(null);
     const caret = React.useRef<number | null>(null);
     let raw = value === null || value === undefined ? "" : String(value);
@@ -59,7 +72,8 @@ export const AmountInput = React.forwardRef<HTMLInputElement, Props>(
       const n = Number(raw);
       raw = String(Math.sign(n) * Math.round(Math.abs(n)) || 0);
     }
-    const shown = groupIndian(clean(raw, allowNegative, allowDecimal));
+    const cleaned = clean(raw, allowNegative, allowDecimal);
+    const shown = grouping === "us" ? groupUS(cleaned) : groupIndian(cleaned);
 
     // Put the cursor back after the same number of digits it was after.
     React.useLayoutEffect(() => {
