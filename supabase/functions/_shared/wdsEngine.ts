@@ -1,16 +1,25 @@
-// Weekly Dip Scalp (BASE v2) engine. Pure functions, no imports. Used by BOTH the edge function and the page. Do not change the rules.
+// Weekly Dip Scalp (BASE v2) + Connors RSI add-on engine. Pure functions, no imports. Used by BOTH the edge function and the page. Do not change the rules.
+// Connors RSI (added 2026-12-15, optimised: streak RSI(3), +0.3 ATR, 5 days): signal = Connors RSI < 10 at the close (S&P 500 stocks and ETFs, price > $5, > $20M traded that day or an ETF).
+// Next session: DAY limit buy 6% below the signal close (fill = lower of the open and the limit). Sell limit at fill + 0.3 x ATR; if not sold
+// by the close of day 5, sell at the close. No stop. It shares the 8 slots with WDS and fills during the day, so it takes free slots first.
 export type Book = "ETF" | "stock";
 export interface Bar { d: string; o: number; h: number; l: number; c: number; v?: number }
 // adv = average daily volume (shares) over the last 50 sessions, null if no volume data
-export interface Row extends Bar { ibs: number | null; atr: number; sma200: number | null; rsi2: number | null; wk: number | null; adv: number | null }
+// crsi = Connors RSI (0-100), null until 101 bars of history
+export interface Row extends Bar { ibs: number | null; atr: number; sma200: number | null; rsi2: number | null; wk: number | null; adv: number | null; crsi: number | null }
 export interface SymState { symbol: string; book: Book; rows: Row[] }
 // target = sell target for the NEXT session (rises with interest); interest = $ per share paid so far; ret is AFTER interest
-export interface Trade { symbol: string; book: Book; bought: string; buy: number; atr: number; target: number; stop: number; days: number; sold: string | null; sell: number; result: string; ret: number; interest: number }
+export type Kind = "WDS" | "Connors";
+export interface Trade { kind: Kind; symbol: string; book: Book; bought: string; buy: number; atr: number; target: number; stop: number; days: number; sold: string | null; sell: number; result: string; ret: number; interest: number }
 // target / stop: for a buy at `price` today (target includes the first night's interest)
 export interface Candidate { symbol: string; book: Book; price: number; ibs: number; rsi2: number; wk: number; atr: number; limit: number; qualifies: boolean; adv: number | null; target: number; stop: number }
 export interface Option extends Candidate { group: "sp500" | "other"; tradable: boolean }
+// Connors RSI limit buy for a session. place = true while slots are free (lowest Connors RSI first); target assumes a fill at the limit.
+export interface ConnorsOrder { symbol: string; book: Book; crsi: number; close: number; limit: number; atr: number; target: number; place: boolean }
 
-export const R = { ibsEtf: 0.10, ibsStock: 0.05, wkMax: 15, perDay: 2, slots: 8, tp: 0.15, sl: 7, maxDays: 20, bdDays: 10, bdAtr: 2, bdLook: 3, volTarget: 0.0225, lo: 0.5, hi: 1.5, comm: 0.014, minAdv: 500_000, interestMonth: 0.015, watchIbs: 0.20, watchPerBook: 5 };
+export const R = { ibsEtf: 0.10, ibsStock: 0.05, wkMax: 15, perDay: 2, slots: 8, tp: 0.15, sl: 7, maxDays: 20, bdDays: 10, bdAtr: 2, bdLook: 3, volTarget: 0.0225, lo: 0.5, hi: 1.5, comm: 0.014, minAdv: 500_000, interestMonth: 0.015, watchIbs: 0.20, watchPerBook: 5,
+  crMax: 10, crLimit: 0.06, crTp: 0.3, crDays: 5, crMinPx: 5, crMinDollars: 20_000_000,
+  crSpyMax: 30 };   // market filter: Connors signals only when SPY daily RSI(2) < crSpyMax (30 = on, 100 = off). ON since 2026-12-15
 export const ETFS = ["SPY","QQQ","IWM","DIA","XLF","XLK","XLE","XLV","XLY","XLP","XLI","XLB","XLU","XLRE","XLC","SMH","XBI","XHB","XRT","KRE"];
 
 function rsi2Of(c: number[]): (number | null)[] {
@@ -22,12 +31,33 @@ function rsi2Of(c: number[]): (number | null)[] {
     return dn === 0 ? (u === 0 ? null : 100) : 100 - 100 / (1 + u / dn);
   });
 }
+// Wilder RSI of any series, seeded with the first change (same as pandas ewm(alpha=1/n, adjust=False))
+function rsiOf(c: number[], n: number): (number | null)[] {
+  let u = 0, dn = 0;
+  return c.map((x, i) => {
+    if (i === 0) return null;
+    const ch = x - c[i - 1], up = Math.max(ch, 0), d = Math.max(-ch, 0);
+    if (i === 1) { u = up; dn = d; } else { u += (up - u) / n; dn += (d - dn) / n; }
+    return dn === 0 ? (u === 0 ? null : 100) : 100 - 100 / (1 + u / dn);
+  });
+}
+/** Connors RSI = (RSI(3) of price + RSI(3) of the up/down streak + percent rank of today's 1-day change among the previous 100) / 3 */
+function crsiOf(c: number[]): (number | null)[] {
+  const st: number[] = [0];
+  for (let i = 1; i < c.length; i++) { const p = st[i - 1]; st.push(c[i] > c[i - 1] ? (p > 0 ? p + 1 : 1) : c[i] < c[i - 1] ? (p < 0 ? p - 1 : -1) : 0); }
+  const r3 = rsiOf(c, 3), rs = rsiOf(st, 3), ch = c.map((x, i) => (i === 0 ? NaN : x / c[i - 1] - 1));
+  return c.map((_, i) => {
+    if (i < 101 || r3[i] === null || rs[i] === null) return null;
+    let k = 0; for (let j = i - 100; j < i; j++) if (ch[j] < ch[i]) k++;
+    return ((r3[i] as number) + (rs[i] as number) + k) / 3;
+  });
+}
 // Monday of the date's week, as YYYY-MM-DD
 function weekOf(d: string): string { const t = new Date(d + "T00:00:00Z"); t.setUTCDate(t.getUTCDate() - ((t.getUTCDay() + 6) % 7)); return t.toISOString().slice(0, 10); }
 
 /** Indicators for one symbol. Give ~2 years of daily bars, oldest first, split-adjusted. */
 export function indicators(bars: Bar[]): Row[] {
-  const c = bars.map(b => b.c), r = rsi2Of(c);
+  const c = bars.map(b => b.c), r = rsi2Of(c), cr = crsiOf(c);
   const weeks: string[] = [], wClose: number[] = [], wIdx: number[] = [];
   bars.forEach(b => { const w = weekOf(b.d); if (weeks[weeks.length - 1] !== w) { weeks.push(w); wClose.push(b.c); } else wClose[wClose.length - 1] = b.c; wIdx.push(weeks.length - 1); });
   const wr = rsi2Of(wClose);
@@ -38,7 +68,7 @@ export function indicators(bars: Bar[]): Row[] {
     const tr = i === 0 ? b.h - b.l : Math.max(b.h - b.l, Math.abs(b.h - c[i - 1]), Math.abs(b.l - c[i - 1]));
     atr = i === 0 ? tr : atr + (tr - atr) / 14;
     sum += b.c; if (i >= 200) sum -= c[i - 200];
-    return { ...b, ibs: b.h > b.l ? (b.c - b.l) / (b.h - b.l) : null, atr, sma200: i >= 199 ? sum / 200 : null, rsi2: r[i], wk: wIdx[i] > 0 ? wr[wIdx[i] - 1] : null, adv: vs > 0 ? vs / vn : null };
+    return { ...b, ibs: b.h > b.l ? (b.c - b.l) / (b.h - b.l) : null, atr, sma200: i >= 199 ? sum / 200 : null, rsi2: r[i], wk: wIdx[i] > 0 ? wr[wIdx[i] - 1] : null, adv: vs > 0 ? vs / vn : null, crsi: cr[i] };
   });
 }
 
@@ -48,6 +78,8 @@ const liquid = (r: Row) => r.adv === null || r.adv === undefined || r.adv >= R.m
 function eligible(r: Row, book: Book) { return r.wk !== null && r.wk < R.wkMax && r.sma200 !== null && r.rsi2 !== null && r.ibs !== null && (book === "ETF" || r.c > r.sma200) && liquid(r); }
 const isSetup = (r: Row, book: Book) => eligible(r, book) && (r.ibs as number) < ibsLim(book);
 
+/** Connors RSI signal on a final daily bar (rows saved before 2026-12-15 have no crsi -> no signal). */
+const crSignal = (r: Row, book: Book) => r.crsi !== null && r.crsi !== undefined && r.crsi < R.crMax && r.atr > 0 && r.c > R.crMinPx && (book === "ETF" || r.c * (r.v ?? 0) > R.crMinDollars);
 /** Shares for one position. freeCash = account minus everything already invested. */
 export function shares(account: number, price: number, atr: number, freeCash: number): number {
   if (!(account > 0 && price > 0 && atr > 0)) return 0;
@@ -79,6 +111,16 @@ export function positionStatus(rows: Row[], buyDate: string, entry: number, atr:
   return { ...e, target: targetOn(entry, atr, buyDate, nextSession(asOf)), interest: interestPerShare(entry, buyDate, asOf), days, price: last?.c ?? entry, action };
 }
 
+/** Connors RSI position you really hold: sell limit = entry + 0.3 ATR (fixed), sell at the close of day 5. No stop. */
+export function connorsStatus(rows: Row[], buyDate: string, entry: number, atr: number) {
+  const after = rows.filter(r => r.d >= buyDate), days = after.filter(r => r.d > buyDate).length, target = entry + R.crTp * atr, last = after[after.length - 1];
+  let action = "Hold";
+  if (after.some(r => r.d > buyDate ? r.h >= target : r.c >= target)) action = "Target reached: check your order";
+  else if (days >= R.crDays) action = `Sell at the close: day ${R.crDays}`;
+  const asOf = last?.d ?? buyDate;
+  return { target, stop: null, interest: interestPerShare(entry, buyDate, asOf), days, price: last?.c ?? entry, action };
+}
+
 /** Whole scan. states = every symbol's recent rows (about 45 sessions). preliminary = today's bar isn't final yet.
  *  others = stocks outside the S&P 500: shown as options only, never traded or logged. */
 export function runScan(states: SymState[], preliminary: boolean, others: SymState[] = []) {
@@ -87,6 +129,10 @@ export function runScan(states: SymState[], preliminary: boolean, others: SymSta
   const by = new Map(states.map(s => [s.symbol, new Map(s.rows.map((r, i) => [r.d, i]))]));
   const st = new Map(states.map(s => [s.symbol, s]));
   const open = new Map<string, Trade>(), trades: Trade[] = [];
+  let pend: { symbol: string; book: Book; r: Row }[] = [];          // Connors RSI limit orders for the current session (from the previous close)
+  const spyRsi = new Map(spy.rows.map(r => [r.d, r.rsi2 ?? 100]));
+  const crPicks = (d: string) => (spyRsi.get(d) ?? 100) >= R.crSpyMax ? [] : states.flatMap(s => { const i = by.get(s.symbol)!.get(d); if (i === undefined) return []; const r = s.rows[i]; return crSignal(r, s.book) ? [{ symbol: s.symbol, book: s.book, r }] : []; })
+    .sort((a, b) => (a.r.crsi as number) - (b.r.crsi as number) || a.symbol.localeCompare(b.symbol));
   const cmp = (a: { rsi2: number; symbol: string }, b: { rsi2: number; symbol: string }) => a.rsi2 - b.rsi2 || a.symbol.localeCompare(b.symbol);
   const picks = (d: string, skip: (s: string) => boolean) => {
     const all = states.flatMap(s => { const i = by.get(s.symbol)!.get(d); if (i === undefined || skip(s.symbol)) return []; const r = s.rows[i]; return isSetup(r, s.book) ? [{ symbol: s.symbol, book: s.book, r, rsi2: r.rsi2 as number }] : []; }).sort(cmp);
@@ -99,6 +145,12 @@ export function runScan(states: SymState[], preliminary: boolean, others: SymSta
       const i = by.get(sym)!.get(d); if (i === undefined) continue;
       const rows = st.get(sym)!.rows, b = rows[i]; p.days++;
       let px: number | null = null, why = "";
+      if (p.kind === "Connors") {                          // fixed target, no stop, day 5
+        if (b.h >= p.target) { px = Math.max(b.o, p.target); why = b.o >= p.target ? "Target (opened above)" : "Target"; }
+        else if (p.days >= R.crDays) { px = b.c; why = "Time limit"; }
+        if (px !== null) { const it = interestPerShare(p.buy, p.bought, d); trades.push({ ...p, sold: d, sell: px, result: why, interest: it, ret: (px - it) / p.buy - 1 }); open.delete(sym); gone.add(sym); }
+        continue;
+      }
       p.target = targetOn(p.buy, p.atr, p.bought, d);      // target covers the interest paid so far
       if (b.o >= p.target) { px = b.o; why = "Target (opened above)"; }
       else if (b.o <= p.stop) { px = b.o; why = "Stop (opened below)"; }
@@ -108,14 +160,30 @@ export function runScan(states: SymState[], preliminary: boolean, others: SymSta
       else if (p.days >= R.maxDays) { px = b.c; why = "Time limit"; }
       if (px !== null) { const it = interestPerShare(p.buy, p.bought, d); trades.push({ ...p, sold: d, sell: px, result: why, interest: it, ret: (px - it) / p.buy - 1 }); open.delete(sym); gone.add(sym); }
     }
+    for (const x of pend) {                                // Connors RSI limit buys fill during the day, before the WDS close buys
+      const i = by.get(x.symbol)!.get(d); if (i === undefined || open.has(x.symbol) || gone.has(x.symbol) || open.size >= R.slots) continue;
+      const b = st.get(x.symbol)!.rows[i], lim = x.r.c * (1 - R.crLimit); if (b.l > lim) continue;
+      const buy = Math.min(b.o, lim), target = buy + R.crTp * x.r.atr;
+      const t: Trade = { kind: "Connors", symbol: x.symbol, book: x.book, bought: d, buy, atr: x.r.atr, target, stop: 0, days: 0, sold: null, sell: b.c, result: "Open", ret: 0, interest: 0 };
+      if (b.c >= target) { trades.push({ ...t, sold: d, sell: b.c, result: "Target (same day)", ret: b.c / buy - 1 }); gone.add(x.symbol); }
+      else open.set(x.symbol, t);
+    }
+    pend = crPicks(d);
     for (const x of picks(d, s => open.has(s) || gone.has(s))) {
       if (open.size >= R.slots) break;
       const e = exits(x.r.c, x.r.atr, d);
-      open.set(x.symbol, { symbol: x.symbol, book: x.book, bought: d, buy: x.r.c, atr: x.r.atr, ...e, days: 0, sold: null, sell: x.r.c, result: "Open", ret: 0, interest: 0 });
+      open.set(x.symbol, { kind: "WDS", symbol: x.symbol, book: x.book, bought: d, buy: x.r.c, atr: x.r.atr, ...e, days: 0, sold: null, sell: x.r.c, result: "Open", ret: 0, interest: 0 });
     }
   }
   const openNow = [...open.values()].map(p => { const rows = st.get(p.symbol)!.rows, last = rows[rows.length - 1], it = interestPerShare(p.buy, p.bought, last.d);
-    return { ...p, sell: last.c, interest: it, ret: (last.c - it) / p.buy - 1, target: targetOn(p.buy, p.atr, p.bought, nextSession(last.d)) }; });
+    return { ...p, sell: last.c, interest: it, ret: (last.c - it) / p.buy - 1, target: p.kind === "Connors" ? p.target : targetOn(p.buy, p.atr, p.bought, nextSession(last.d)) }; });
+  // Connors RSI orders. connorsActive = orders working in the CURRENT session (from the previous close; already placed this morning).
+  // connorsNext = orders for the NEXT session from the latest close (preliminary until 4:00 pm). place = a slot is free for it now.
+  const free = R.slots - openNow.length, held = new Set(openNow.map(p => p.symbol));
+  const toO = (x: { symbol: string; book: Book; r: Row }, k: number): ConnorsOrder => { const limit = Math.floor(x.r.c * (1 - R.crLimit) * 100) / 100;
+    return { symbol: x.symbol, book: x.book, crsi: x.r.crsi as number, close: x.r.c, limit, atr: x.r.atr, target: limit + R.crTp * x.r.atr, place: k < free }; };
+  const connorsNext = crPicks(session).filter(x => !held.has(x.symbol)).map(toO);
+  const connorsActive = preliminary ? pend.filter(x => !held.has(x.symbol)).map(toO) : [];
   const today = states.flatMap(s => { const r = s.rows[s.rows.length - 1]; return r && r.d === session && eligible(r, s.book) ? [{ symbol: s.symbol, book: s.book, r }] : []; });
   const toC = (x: { symbol: string; book: Book; r: Row }): Candidate => { const limit = Math.floor((x.r.l + ibsLim(x.book) * (x.r.h - x.r.l)) * 100) / 100, px = Math.min(x.r.c, limit);
     return { symbol: x.symbol, book: x.book, price: x.r.c, ibs: x.r.ibs!, rsi2: x.r.rsi2!, wk: x.r.wk!, atr: x.r.atr, limit, qualifies: x.r.ibs! < ibsLim(x.book), adv: x.r.adv ?? null, ...exits(px, x.r.atr, session) }; };
@@ -126,5 +194,5 @@ export function runScan(states: SymState[], preliminary: boolean, others: SymSta
   const more = others.flatMap(s => { const r = s.rows[s.rows.length - 1]; return r && r.d === session && r.c >= 5 && eligible(r, s.book) && r.ibs! < R.watchIbs ? [toC({ symbol: s.symbol, book: s.book, r })] : []; });
   const options: Option[] = [...watch.map(x => ({ ...x, group: "sp500" as const, tradable: tradable.has(x.symbol) })), ...more.map(x => ({ ...x, group: "other" as const, tradable: false }))]
     .sort((a, b) => (a.group === b.group ? b.price - a.price : a.group === "sp500" ? -1 : 1));
-  return { session, preliminary, candidates, options, othersScanned: others.length, confirmed: preliminary ? [] : picks(session, () => false).map(toC), trades: trades.sort((a, b) => b.bought.localeCompare(a.bought)), open: openNow, eligibleThisWeek: today.length, scanned: states.length, stale: states.filter(s => s.rows[s.rows.length - 1]?.d !== session).map(s => s.symbol) };
+  return { session, preliminary, candidates, options, othersScanned: others.length, confirmed: preliminary ? [] : picks(session, () => false).map(toC), connorsNext, connorsActive, freeSlots: free, trades: trades.sort((a, b) => b.bought.localeCompare(a.bought)), open: openNow, eligibleThisWeek: today.length, scanned: states.length, stale: states.filter(s => s.rows[s.rows.length - 1]?.d !== session).map(s => s.symbol) };
 }

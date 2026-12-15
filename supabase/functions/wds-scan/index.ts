@@ -1,4 +1,4 @@
-// Supabase edge function "wds-scan". POST {mode:"batch",offset} | {mode:"finish"} | {mode:"weekly",offset} | {mode:"auto"} (cron).
+// Supabase edge function "wds-scan" (WDS + Connors RSI, 2026-12-15). POST {mode:"batch",offset} | {mode:"finish"} | {mode:"weekly",offset} | {mode:"auto"} (cron).
 import { createClient } from "npm:@supabase/supabase-js@2";
 import { indicators, runScan, ETFS, R, type Bar, type SymState } from "../_shared/wdsEngine.ts";
 import { STOCKS } from "../_shared/wdsUniverse.ts";
@@ -48,7 +48,7 @@ async function finish() {
   if (main.length < ALL.length * 0.9) throw new Error(`Only ${main.length} of ${ALL.length} symbols loaded, so no signals were produced. Try again.`);
   const t = ny(), last = st.find((s) => s.symbol === "SPY")?.rows.at(-1)?.d, prelim = last === t.date && t.hm < 1615, res = runScan(main, prelim, extra);
   const w = await db.from("wds_scan").upsert({ id: 1, result: res, scanned_at: new Date().toISOString() }); if (w.error) throw w.error;
-  const add = res.trades.filter((x) => x.bought > "2026-11-27").map((x) => ({ symbol: x.symbol, book: x.book, bought: x.bought, buy_price: x.buy, atr: x.atr, sold: x.sold, sell_price: x.sell, days: x.days, net_return: x.ret - 0.0006, exit_reason: x.result, source: "model" }));
+  const add = res.trades.filter((x) => x.bought > "2026-11-27").map((x) => ({ symbol: x.symbol, book: x.kind === "Connors" ? "Connors" : x.book, bought: x.bought, buy_price: x.buy, atr: x.atr, sold: x.sold, sell_price: x.sell, days: x.days, net_return: x.ret - 0.0006, exit_reason: x.result, source: "model" }));
   if (add.length) { const h = await db.from("wds_history").upsert(add, { onConflict: "symbol,bought", ignoreDuplicates: true }); if (h.error) throw h.error; }
   return res;
 }

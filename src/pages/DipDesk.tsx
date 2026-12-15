@@ -18,7 +18,8 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { useToast } from "@/hooks/use-toast";
 import { AlertTriangle, Copy, Loader2, Pencil, RefreshCw, Trash2 } from "lucide-react";
-import { R, exits, positionStatus, shares, type Candidate, type Option, type Row, type Trade } from "@/lib/wdsEngine";
+import { R, connorsStatus, exits, nextSession, positionStatus, shares, type Candidate, type ConnorsOrder, type Option, type Row, type Trade } from "@/lib/wdsEngine";
+import { ConnorsCard, ConnorsGuide } from "@/components/dipdesk/Connors";
 import {
   COMMISSION, bothTimes, clockBoth, fetchLive, marketOpen, num, nyClock, nyNow, pct, periodStart, shareCount, summarize, usd, vol, type LiveQuote, type Summary,
 } from "@/lib/dipDesk";
@@ -34,6 +35,10 @@ interface ScanResult {
   options?: Option[];
   othersScanned?: number;
   confirmed: Candidate[];
+  /** Connors RSI limit buys for the next session (lowest Connors RSI first) and those working today. */
+  connorsNext?: ConnorsOrder[];
+  connorsActive?: ConnorsOrder[];
+  freeSlots?: number;
   trades: Trade[];
   open: Trade[];
   eligibleThisWeek: number;
@@ -49,7 +54,9 @@ interface Position {
   shares: number;
   sold: string | null;
   sell_price: number | null;
+  strategy?: Strategy;
 }
+type Strategy = "WDS" | "Connors";
 interface HistoryRow {
   symbol: string;
   book: string;
@@ -61,6 +68,7 @@ interface HistoryRow {
   net_return: number | null;
   exit_reason: string | null;
   source: string;
+  atr?: number | null;
 }
 type Period = "30d" | "3m" | "12m" | "all";
 type Outcome = "all" | "win" | "loss";
@@ -144,7 +152,7 @@ const Desk = ({ userId, now, toast }: { userId: string; now: Date; toast: ToastF
   const [scanError, setScanError] = useState<string | null>(null);
   const [form, setForm] = useState<
     | null
-    | { mode: "buy" | "edit"; id?: string; symbol: string; price: string; shares: string; date: string; atr: string }
+    | { mode: "buy" | "edit"; id?: string; symbol: string; price: string; shares: string; date: string; atr: string; strategy?: Strategy }
   >(null);
   const [sellForm, setSellForm] = useState<null | { id: string; symbol: string; price: string; date: string }>(null);
   const [saving, setSaving] = useState(false);
@@ -167,12 +175,11 @@ const Desk = ({ userId, now, toast }: { userId: string; now: Date; toast: ToastF
       ...x, entry_price: Number(x.entry_price), atr: Number(x.atr), sell_price: x.sell_price == null ? null : Number(x.sell_price),
     }));
     setPositions(pos);
-    const syms = [...new Set(pos.filter((x) => !x.sold).map((x) => x.symbol))];
-    if (syms.length) {
-      const { data, error } = await db.from("wds_state").select("symbol, rows").in("symbol", syms);
-      if (error) setLoadError(error.message);
-      setStates(new Map((data ?? []).map((r: { symbol: string; rows: Row[] }) => [r.symbol, r.rows])));
-    } else setStates(new Map());
+    // SPY too: its RSI(2) is the Connors RSI market filter
+    const syms = [...new Set([...pos.filter((x) => !x.sold).map((x) => x.symbol), "SPY"])];
+    const { data, error } = await db.from("wds_state").select("symbol, rows").in("symbol", syms);
+    if (error) setLoadError(error.message);
+    setStates(new Map((data ?? []).map((r: { symbol: string; rows: Row[] }) => [r.symbol, r.rows])));
   }, [userId]);
   useEffect(() => {
     void load();
@@ -316,7 +323,7 @@ const Desk = ({ userId, now, toast }: { userId: string; now: Date; toast: ToastF
     if (!(price > 0) || !(qty > 0) || !Number.isInteger(qty) || !(atr > 0) || !form.date || !form.symbol.trim())
       return toast({ title: "Check the fields", description: "Price, shares (whole number), ATR and date are needed.", variant: "destructive" });
     setSaving(true);
-    const row = { symbol: form.symbol.trim().toUpperCase(), bought: form.date, entry_price: price, shares: qty, atr };
+    const row = { symbol: form.symbol.trim().toUpperCase(), bought: form.date, entry_price: price, shares: qty, atr, strategy: form.strategy ?? "WDS" };
     const { error } =
       form.mode === "edit" && form.id
         ? await db.from("wds_positions").update(row).eq("id", form.id)
@@ -570,6 +577,24 @@ const Desk = ({ userId, now, toast }: { userId: string; now: Date; toast: ToastF
         </CardContent>
       </Card>
 
+      <ConnorsCard
+        orders={res?.connorsNext ?? []}
+        active={res?.connorsActive ?? []}
+        freeSlots={res?.freeSlots ?? null}
+        preliminary={!!res && (res.preliminary || (res.session === t.date && !t.weekend && t.hm < 1615))}
+        spyRsi2={states.get("SPY")?.at(-1)?.rsi2 ?? null}
+        account={account}
+        freeCash={account != null ? account - open.reduce((s, p) => s + p.entry_price * p.shares, 0) : 0}
+        onCopy={(text) => void copy(text)}
+        onBought={(o, qty, fillDay) =>
+          setForm({
+            mode: "buy", strategy: "Connors", symbol: o.symbol, price: o.limit.toFixed(2), shares: qty ? String(qty) : "",
+            date: fillDay === "today" || (res && res.session < t.date) ? t.date : nextSession(res!.session), atr: String(Number(o.atr.toFixed(4))),
+          })
+        }
+      />
+      <ConnorsGuide />
+
       <AllStocks res={res} onRefreshed={load} toast={toast} />
 
       {/* My positions */}
@@ -581,7 +606,10 @@ const Desk = ({ userId, now, toast }: { userId: string; now: Date; toast: ToastF
               Add a position
             </Button>
           </div>
-          <CardDescription>Place the target as a good-till-cancelled limit sell for regular hours only, not pre-market.</CardDescription>
+          <CardDescription>
+            Place the target as a good-till-cancelled limit sell for regular hours only, not pre-market. WDS targets rise a little every morning (interest);
+            Connors RSI targets are fixed, with no stop, and sell at the close on day {R.crDays}.
+          </CardDescription>
         </CardHeader>
         <CardContent>
           {open.length === 0 ? (
@@ -608,23 +636,27 @@ const Desk = ({ userId, now, toast }: { userId: string; now: Date; toast: ToastF
                 <TableBody>
                   {open.map((p) => {
                     const rows = states.get(p.symbol);
-                    const st = rows ? positionStatus(rows, p.bought, p.entry_price, p.atr) : null;
-                    const e = st ?? exits(p.entry_price, p.atr, p.bought);
+                    const isC = p.strategy === "Connors";
+                    const st = rows ? (isC ? connorsStatus(rows, p.bought, p.entry_price, p.atr) : positionStatus(rows, p.bought, p.entry_price, p.atr)) : null;
+                    const e = st ?? (isC ? { target: p.entry_price + R.crTp * p.atr, stop: null } : exits(p.entry_price, p.atr, p.bought));
                     const pl = st ? (st.price - p.entry_price) * p.shares : null;
                     const alert = st && st.action !== "Hold";
                     return (
                       <TableRow key={p.id} className={alert ? "bg-amber-500/10" : undefined}>
-                        <TableCell className="font-semibold">{p.symbol}</TableCell>
+                        <TableCell>
+                          <span className="font-semibold">{p.symbol}</span>{" "}
+                          <Badge variant={isC ? "default" : "outline"} className="ml-1">{isC ? "Connors" : "WDS"}</Badge>
+                        </TableCell>
                         <TableCell>{p.bought}</TableCell>
                         <TableCell className="text-right tabular-nums">{usd(p.entry_price)}</TableCell>
                         <TableCell className="text-right tabular-nums">{shareCount(p.shares)}</TableCell>
-                        <TableCell className="text-right tabular-nums">{st ? st.days : "—"}</TableCell>
+                        <TableCell className="text-right tabular-nums">{st ? (isC ? `${st.days} of ${R.crDays}` : st.days) : "—"}</TableCell>
                         <TableCell className="text-right tabular-nums">{st ? usd(st.price) : "—"}</TableCell>
                         <TableCell className={`text-right tabular-nums ${pl == null ? "" : pl >= 0 ? "text-green-600" : "text-red-600"}`}>
                           {pl == null ? "—" : `${usd(pl)} (${pct(st!.price / p.entry_price - 1)})`}
                         </TableCell>
                         <TableCell className="text-right font-semibold tabular-nums">{usd(e.target)}</TableCell>
-                        <TableCell className="text-right tabular-nums">{usd(e.stop)}</TableCell>
+                        <TableCell className="text-right tabular-nums">{e.stop == null ? "No stop" : usd(e.stop)}</TableCell>
                         <TableCell className="text-right tabular-nums">{st ? usd(st.interest * p.shares) : "—"}</TableCell>
                         <TableCell className={alert ? "font-semibold text-amber-700 dark:text-amber-400" : ""}>
                           {st ? st.action : "No price data yet. Scan to update."}
@@ -639,7 +671,7 @@ const Desk = ({ userId, now, toast }: { userId: string; now: Date; toast: ToastF
                               variant="ghost"
                               className="h-8 w-8"
                               aria-label={`Edit ${p.symbol}`}
-                              onClick={() => setForm({ mode: "edit", id: p.id, symbol: p.symbol, price: String(p.entry_price), shares: String(p.shares), date: p.bought, atr: String(p.atr) })}
+                              onClick={() => setForm({ mode: "edit", id: p.id, symbol: p.symbol, price: String(p.entry_price), shares: String(p.shares), date: p.bought, atr: String(p.atr), strategy: p.strategy ?? "WDS" })}
                             >
                               <Pencil className="h-4 w-4" />
                             </Button>
@@ -658,7 +690,7 @@ const Desk = ({ userId, now, toast }: { userId: string; now: Date; toast: ToastF
         </CardContent>
       </Card>
 
-      <PastTrades open={res?.open ?? []} positions={positions} onEdit={(p) => setForm({ mode: "edit", id: p.id, symbol: p.symbol, price: String(p.entry_price), shares: String(p.shares), date: p.bought, atr: String(p.atr) })} onDelete={(p) => void removePosition(p)} />
+      <PastTrades open={res?.open ?? []} positions={positions} onEdit={(p) => setForm({ mode: "edit", id: p.id, symbol: p.symbol, price: String(p.entry_price), shares: String(p.shares), date: p.bought, atr: String(p.atr), strategy: p.strategy ?? "WDS" })} onDelete={(p) => void removePosition(p)} />
 
       {/* Buy / edit form */}
       <Dialog open={!!form} onOpenChange={(o) => !o && setForm(null)}>
@@ -685,11 +717,25 @@ const Desk = ({ userId, now, toast }: { userId: string; now: Date; toast: ToastF
                 <Field label="ATR (from the scan)">
                   <Input inputMode="decimal" value={form.atr} onChange={(e) => setForm({ ...form, atr: e.target.value })} />
                 </Field>
+                <Field label="Strategy">
+                  <Select value={form.strategy ?? "WDS"} onValueChange={(v) => setForm({ ...form, strategy: v as Strategy })}>
+                    <SelectTrigger aria-label="Strategy"><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="WDS">WDS</SelectItem>
+                      <SelectItem value="Connors">Connors RSI</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </Field>
                 {Number(form.price) > 0 && Number(form.atr) > 0 && (
-                  <div className="text-xs text-muted-foreground">
-                    Target {usd(exits(Number(form.price), Number(form.atr), form.date || undefined).target)}
-                    <br />
-                    Stop {usd(exits(Number(form.price), Number(form.atr), form.date || undefined).stop)}
+                  <div className="col-span-2 text-xs text-muted-foreground">
+                    {form.strategy === "Connors" ? (
+                      <>Target {usd(Number(form.price) + R.crTp * Number(form.atr))} (fixed) · No stop · sell at the close on day {R.crDays}</>
+                    ) : (
+                      <>
+                        Target {usd(exits(Number(form.price), Number(form.atr), form.date || undefined).target)} · Stop{" "}
+                        {usd(exits(Number(form.price), Number(form.atr), form.date || undefined).stop)}
+                      </>
+                    )}
                   </div>
                 )}
               </div>
@@ -923,6 +969,8 @@ const PastTrades = ({
   const [period, setPeriod] = useState<Period>("30d");
   const [symbol, setSymbol] = useState("");
   const [outcome, setOutcome] = useState<Outcome>("all");
+  const [strat, setStrat] = useState<"all" | Strategy>("all");
+  const [byStrat, setByStrat] = useState<Record<Strategy, Summary> | null>(null);
   const [rows, setRows] = useState<HistoryRow[]>([]);
   const [count, setCount] = useState(0);
   const [summary, setSummary] = useState<Summary | null>(null);
@@ -939,9 +987,11 @@ const PastTrades = ({
       if (sym) x = x.eq("symbol", sym);
       if (outcome === "win") x = x.gt("net_return", 0);
       if (outcome === "loss") x = x.lte("net_return", 0);
+      if (strat === "Connors") x = x.eq("book", "Connors");
+      if (strat === "WDS") x = x.in("book", ["ETF", "stock"]);
       return x;
     },
-    [from, sym, outcome],
+    [from, sym, outcome, strat],
   );
 
   const loadPage = useCallback(
@@ -964,11 +1014,13 @@ const PastTrades = ({
   useEffect(() => {
     void loadPage(0);
     setSummary(null);
+    setByStrat(null);
     let alive = true;
     void (async () => {
       const all: number[] = [];
+      const per: Record<Strategy, number[]> = { WDS: [], Connors: [] };
       for (let a = 0; ; a += 1000) {
-        const { data, error: e } = await filtered("net_return, bought, symbol")
+        const { data, error: e } = await filtered("net_return, bought, symbol, book")
           .order("bought")
           .order("symbol")
           .range(a, a + 999);
@@ -976,10 +1028,17 @@ const PastTrades = ({
           if (alive) setError(e.message);
           return;
         }
-        all.push(...((data ?? []) as unknown as { net_return: number | null }[]).map((r) => Number(r.net_return ?? 0)));
+        for (const r of (data ?? []) as unknown as { net_return: number | null; book: string }[]) {
+          const v = Number(r.net_return ?? 0);
+          all.push(v);
+          per[r.book === "Connors" ? "Connors" : "WDS"].push(v);
+        }
         if (!data || data.length < 1000) break;
       }
-      if (alive) setSummary(summarize(all));
+      if (alive) {
+        setSummary(summarize(all));
+        setByStrat({ WDS: summarize(per.WDS), Connors: summarize(per.Connors) });
+      }
     })();
     return () => {
       alive = false;
@@ -987,13 +1046,17 @@ const PastTrades = ({
   }, [loadPage, filtered]);
 
   const openRows = open.filter(
-    (o) => (!from || o.bought >= from) && (!sym || o.symbol === sym) && (outcome === "all" || (outcome === "win" ? o.ret > 0 : o.ret <= 0)),
+    (o) =>
+      (!from || o.bought >= from) &&
+      (!sym || o.symbol === sym) &&
+      (outcome === "all" || (outcome === "win" ? o.ret > 0 : o.ret <= 0)) &&
+      (strat === "all" || (o.kind ?? "WDS") === strat),
   );
 
   // My own closed positions, after commission.
   const mine = positions
     .filter((p) => p.sold && p.sell_price != null)
-    .filter((p) => (!from || p.bought >= from) && (!sym || p.symbol === sym))
+    .filter((p) => (!from || p.bought >= from) && (!sym || p.symbol === sym) && (strat === "all" || (p.strategy ?? "WDS") === strat))
     .map((p) => {
       const cost = p.entry_price * p.shares;
       const profit = (p.sell_price! - p.entry_price) * p.shares - 2 * COMMISSION * p.shares;
@@ -1027,6 +1090,14 @@ const PastTrades = ({
               <SelectItem value="loss">Losers</SelectItem>
             </SelectContent>
           </Select>
+          <Select value={strat} onValueChange={(v) => setStrat(v as "all" | Strategy)}>
+            <SelectTrigger className="w-36" aria-label="Strategy"><SelectValue /></SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">All</SelectItem>
+              <SelectItem value="WDS">WDS</SelectItem>
+              <SelectItem value="Connors">Connors</SelectItem>
+            </SelectContent>
+          </Select>
         </div>
       </CardHeader>
       <CardContent>
@@ -1040,13 +1111,27 @@ const PastTrades = ({
             <p className="text-sm text-muted-foreground">Model results. Buys at the final closing price, so real results will be lower.</p>
             {error && <ErrorBox text={error} />}
             <SummaryBar s={summary} />
+            {byStrat && (
+              <p className="text-sm">
+                Win rate by strategy:{" "}
+                {(["WDS", "Connors"] as Strategy[]).map((k, i) => (
+                  <span key={k}>
+                    {i > 0 && " · "}
+                    <strong>{k}</strong> {byStrat[k].winRate == null ? "—" : `${(byStrat[k].winRate! * 100).toFixed(1)}%`}{" "}
+                    <span className="text-muted-foreground">({byStrat[k].trades} trades)</span>
+                  </span>
+                ))}
+              </p>
+            )}
             <div className="overflow-x-auto">
-              <Table className="min-w-[800px]">
+              <Table className="min-w-[960px] [&_td]:whitespace-nowrap [&_th]:whitespace-nowrap">
                 <TableHeader>
                   <TableRow>
                     <TableHead>Symbol</TableHead>
+                    <TableHead>Strategy</TableHead>
                     <TableHead>Bought</TableHead>
                     <TableHead className="text-right">Buy price</TableHead>
+                    <TableHead className="text-right">Stop</TableHead>
                     <TableHead>Sold</TableHead>
                     <TableHead className="text-right">Sell price</TableHead>
                     <TableHead className="text-right">Days</TableHead>
@@ -1058,8 +1143,10 @@ const PastTrades = ({
                   {openRows.map((o) => (
                     <TableRow key={`open-${o.symbol}`} className="bg-primary/5">
                       <TableCell className="font-semibold">{o.symbol}</TableCell>
+                      <TableCell>{o.kind ?? "WDS"}</TableCell>
                       <TableCell>{o.bought}</TableCell>
                       <TableCell className="text-right tabular-nums">{usd(o.buy)}</TableCell>
+                      <TableCell className="text-right tabular-nums">{o.kind === "Connors" || !o.stop ? "None" : usd(o.stop)}</TableCell>
                       <TableCell>—</TableCell>
                       <TableCell className="text-right tabular-nums">{usd(o.sell)} now</TableCell>
                       <TableCell className="text-right tabular-nums">{o.days}</TableCell>
@@ -1069,11 +1156,16 @@ const PastTrades = ({
                   ))}
                   {rows.map((r) => {
                     const ret = r.net_return == null ? null : Number(r.net_return);
+                    const isC = r.book === "Connors";
                     return (
                       <TableRow key={`${r.symbol}-${r.bought}`}>
                         <TableCell className="font-semibold">{r.symbol}</TableCell>
+                        <TableCell>{isC ? "Connors" : "WDS"}</TableCell>
                         <TableCell>{r.bought}</TableCell>
                         <TableCell className="text-right tabular-nums">{usd(Number(r.buy_price))}</TableCell>
+                        <TableCell className="text-right tabular-nums">
+                          {isC ? "None" : r.atr == null ? "—" : usd(Number(r.buy_price) - R.sl * Number(r.atr))}
+                        </TableCell>
                         <TableCell>{r.sold ?? "—"}</TableCell>
                         <TableCell className="text-right tabular-nums">{r.sell_price == null ? "—" : usd(Number(r.sell_price))}</TableCell>
                         <TableCell className="text-right tabular-nums">{r.days ?? "—"}</TableCell>
@@ -1083,7 +1175,7 @@ const PastTrades = ({
                     );
                   })}
                   {!busy && rows.length === 0 && openRows.length === 0 && (
-                    <TableRow><TableCell colSpan={8} className="text-center text-muted-foreground">No trades for this filter.</TableCell></TableRow>
+                    <TableRow><TableCell colSpan={10} className="text-center text-muted-foreground">No trades for this filter.</TableCell></TableRow>
                   )}
                 </TableBody>
               </Table>
@@ -1130,7 +1222,10 @@ const PastTrades = ({
                   ) : (
                     [...mine].sort((a, b) => b.p.sold!.localeCompare(a.p.sold!)).map(({ p, profit, ret, days }) => (
                       <TableRow key={p.id}>
-                        <TableCell className="font-semibold">{p.symbol}</TableCell>
+                        <TableCell>
+                          <span className="font-semibold">{p.symbol}</span>{" "}
+                          <Badge variant={p.strategy === "Connors" ? "default" : "outline"} className="ml-1">{p.strategy ?? "WDS"}</Badge>
+                        </TableCell>
                         <TableCell>{p.bought}</TableCell>
                         <TableCell className="text-right tabular-nums">{usd(p.entry_price)}</TableCell>
                         <TableCell>{p.sold}</TableCell>
