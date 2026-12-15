@@ -584,7 +584,7 @@ const Desk = ({ userId, now, toast }: { userId: string; now: Date; toast: ToastF
 
       <ConnorsGuide />
 
-      <AllStocks res={res} onRefreshed={load} toast={toast} />
+      <AllStocks res={res} onRefreshed={load} toast={toast} account={account} freeCash={freeCash} />
 
       {/* My positions */}
       <Card>
@@ -812,7 +812,9 @@ const SummaryBar = ({ s, extra }: { s: Summary | null; extra?: React.ReactNode }
 type StockFilter = "all" | "sp500" | "signal";
 
 /** Everything the scan found worth seeing. Other stocks are view only: never traded. */
-const AllStocks = ({ res, onRefreshed, toast }: { res: ScanResult | undefined; onRefreshed: () => Promise<void>; toast: ToastFn }) => {
+const AllStocks = ({ res, onRefreshed, toast, account, freeCash }: {
+  res: ScanResult | undefined; onRefreshed: () => Promise<void>; toast: ToastFn; account: number | null; freeCash: number;
+}) => {
   const [filter, setFilter] = useState<StockFilter>("all");
   const [refreshing, setRefreshing] = useState<{ done: number; total: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -850,34 +852,44 @@ const AllStocks = ({ res, onRefreshed, toast }: { res: ScanResult | undefined; o
 
   const table = (rows: Option[]) => (
     <div className="overflow-x-auto">
-      <Table className="min-w-[1000px] [&_td]:whitespace-nowrap [&_th]:whitespace-nowrap">
+      <Table className="min-w-[1150px] [&_td]:whitespace-nowrap [&_th]:whitespace-nowrap">
         <TableHeader>
           <TableRow>
             <TableHead>Symbol</TableHead>
             <TableHead className="text-right">Price</TableHead>
-            <TableHead className="text-right">Avg volume</TableHead>
+            <TableHead className="text-right">Buy price</TableHead>
+            <TableHead className="text-right">Shares</TableHead>
+            <TableHead className="text-right">Cost</TableHead>
+            <TableHead className="text-right">Target</TableHead>
+            <TableHead className="text-right">Stop loss</TableHead>
             <TableHead className="text-right">IBS</TableHead>
             <TableHead className="text-right">RSI(2)</TableHead>
             <TableHead className="text-right">Last week RSI(2)</TableHead>
-            <TableHead className="text-right">Target</TableHead>
-            <TableHead className="text-right">Stop</TableHead>
+            <TableHead className="text-right">Avg volume</TableHead>
             <TableHead>Signal</TableHead>
             <TableHead />
           </TableRow>
         </TableHeader>
         <TableBody>
-          {rows.map((o) => (
+          {rows.map((o) => {
+            // same buy price the target and stop are worked out from; shares sized like Today's trades
+            const buy = Math.min(o.price, o.limit);
+            const qty = account == null ? null : freeCash > 0 ? shares(account, buy, o.atr, freeCash) : 0;
+            return (
             <TableRow key={o.symbol}>
               <TableCell className="font-semibold">
                 {o.symbol} <span className="text-xs font-normal text-muted-foreground">{o.book}</span>
               </TableCell>
               <TableCell className="text-right tabular-nums">{usd(o.price)}</TableCell>
-              <TableCell className="text-right tabular-nums">{vol(o.adv)}</TableCell>
+              <TableCell className="text-right font-semibold tabular-nums">{usd(buy)}</TableCell>
+              <TableCell className="text-right font-bold tabular-nums">{qty == null ? "—" : qty === 0 ? <span className="text-xs font-normal text-muted-foreground">No cash left</span> : shareCount(qty)}</TableCell>
+              <TableCell className="text-right tabular-nums">{qty ? usd(qty * buy) : "—"}</TableCell>
+              <TableCell className="text-right font-semibold tabular-nums text-green-600">{usd(o.target)}</TableCell>
+              <TableCell className="text-right font-semibold tabular-nums text-red-600">{usd(o.stop)}</TableCell>
               <TableCell className="text-right tabular-nums">{num(o.ibs)}</TableCell>
               <TableCell className="text-right tabular-nums">{num(o.rsi2, 1)}</TableCell>
               <TableCell className="text-right tabular-nums">{num(o.wk, 1)}</TableCell>
-              <TableCell className="text-right tabular-nums text-green-600">{usd(o.target)}</TableCell>
-              <TableCell className="text-right tabular-nums text-red-600">{usd(o.stop)}</TableCell>
+              <TableCell className="text-right tabular-nums">{vol(o.adv)}</TableCell>
               <TableCell>
                 <Badge variant={o.qualifies ? "default" : "outline"}>{o.qualifies ? "Signal now" : "Close to a signal"}</Badge>
               </TableCell>
@@ -891,7 +903,8 @@ const AllStocks = ({ res, onRefreshed, toast }: { res: ScanResult | undefined; o
                 )}
               </TableCell>
             </TableRow>
-          ))}
+            );
+          })}
         </TableBody>
       </Table>
     </div>
@@ -908,7 +921,8 @@ const AllStocks = ({ res, onRefreshed, toast }: { res: ScanResult | undefined; o
           </Button>
         </div>
         <CardDescription>
-          You trade only the S&amp;P 500 and the 20 ETFs. Other stocks are shown for information only.
+          You trade only the S&amp;P 500 and the 20 ETFs. Other stocks are shown for information only. Shares are sized from your account and
+          free cash, as if this were your only buy today; target and stop loss are for a buy at the buy price.
           {res ? ` Checked ${res.scanned} S&P 500 and ETF symbols and ${res.othersScanned ?? 0} other stocks.` : ""}
         </CardDescription>
         {refreshing && (
