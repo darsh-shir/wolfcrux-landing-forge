@@ -1,13 +1,11 @@
-// Dip Desk: Connors RSI + Big Drop limit-buy card and the strategy guide. Rules live in src/lib/wdsEngine.ts; this file only shows them.
+// Dip Desk: strategy badge and the strategy guide. Rules live in src/lib/wdsEngine.ts; this file only shows them.
 import { useState } from "react";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { ChevronDown, Copy } from "lucide-react";
-import { R, shares, type ConnorsOrder, type Kind } from "@/lib/wdsEngine";
-import { num, shareCount, usd } from "@/lib/dipDesk";
+import { ChevronDown } from "lucide-react";
+import type { Kind } from "@/lib/wdsEngine";
 
 const TABLE = "[&_td]:whitespace-nowrap [&_th]:whitespace-nowrap";
 
@@ -17,150 +15,11 @@ export const KIND_LABEL: Record<Kind, string> = { WDS: "WDS", Connors: "Connors"
 export const StrategyBadge = ({ kind, className }: { kind: Kind; className?: string }) => (
   <Badge
     variant={kind === "WDS" ? "outline" : kind === "Connors" ? "default" : "secondary"}
-    className={`${kind === "BigDrop" ? "bg-amber-500/15 text-amber-800 dark:text-amber-300 hover:bg-amber-500/20" : ""} ${className ?? ""}`}
+    className={`shrink-0 whitespace-nowrap ${kind === "BigDrop" ? "bg-amber-500/15 text-amber-800 dark:text-amber-300 hover:bg-amber-500/20" : ""} ${className ?? ""}`}
   >
     {KIND_LABEL[kind]}
   </Badge>
 );
-
-interface Props {
-  orders: ConnorsOrder[];
-  active: ConnorsOrder[];
-  freeSlots: number | null;
-  preliminary: boolean;
-  spyRsi2: number | null;
-  account: number | null;
-  freeCash: number;
-  onCopy: (text: string) => void;
-  onBought: (o: ConnorsOrder, qty: number | null, fillDay: "today" | "next") => void;
-}
-
-/** Sizes the rows that can be placed, in the engine's order (Connors first, then Big Drop). */
-function sized(orders: ConnorsOrder[], account: number | null, freeCash: number) {
-  let cash = freeCash;
-  return orders.map((o) => {
-    if (!o.place || account == null) return { o, qty: null as number | null };
-    const qty = cash > 0 ? shares(account, o.limit, o.atr, cash) : 0;
-    cash -= qty * o.limit;
-    return { o, qty };
-  });
-}
-
-const signalText = (o: ConnorsOrder) =>
-  o.kind === "BigDrop" ? `${(o.move * 100).toFixed(1)}%` : `CRSI ${num(o.crsi, 1)}`;
-
-const OrderTable = ({ rows, onCopy, onBought, fillDay }: {
-  rows: { o: ConnorsOrder; qty: number | null }[];
-  onCopy: Props["onCopy"];
-  onBought: Props["onBought"];
-  fillDay: "today" | "next";
-}) => (
-  <div className="overflow-x-auto">
-    <Table className={`min-w-[1150px] ${TABLE}`}>
-      <TableHeader>
-        <TableRow>
-          <TableHead>Strategy</TableHead>
-          <TableHead>Symbol</TableHead>
-          <TableHead className="text-right">Signal</TableHead>
-          <TableHead className="text-right">Close</TableHead>
-          <TableHead className="text-right">Limit buy</TableHead>
-          <TableHead className="text-right">Sell target if filled at the limit</TableHead>
-          <TableHead className="text-right">Sell by day</TableHead>
-          <TableHead className="text-right">Shares</TableHead>
-          <TableHead>Order to copy</TableHead>
-          <TableHead />
-        </TableRow>
-      </TableHeader>
-      <TableBody>
-        {rows.map(({ o, qty }) => {
-          const ticket = o.place && qty ? `BUY ${shareCount(qty)} ${o.symbol}, limit $${o.limit.toFixed(2)}, DAY order (regular hours)` : "";
-          return (
-            <TableRow key={`${o.kind}-${o.symbol}`} className={o.place ? undefined : "opacity-50"}>
-              <TableCell><StrategyBadge kind={o.kind} /></TableCell>
-              <TableCell>
-                <span className="font-semibold">{o.symbol}</span> <span className="text-xs text-muted-foreground">{o.book}</span>
-              </TableCell>
-              <TableCell className="text-right tabular-nums">{signalText(o)}</TableCell>
-              <TableCell className="text-right tabular-nums">{usd(o.close)}</TableCell>
-              <TableCell className="text-right font-semibold tabular-nums">{usd(o.limit)}</TableCell>
-              <TableCell className="text-right tabular-nums text-green-600">{usd(o.target)}</TableCell>
-              <TableCell className="text-right tabular-nums">Day {o.maxDays}</TableCell>
-              <TableCell className="text-right font-semibold tabular-nums">{o.place ? (qty == null ? "—" : shareCount(qty)) : "—"}</TableCell>
-              <TableCell>
-                {!o.place ? (
-                  <span className="text-sm text-muted-foreground">Only if a slot frees up</span>
-                ) : ticket ? (
-                  <div className="flex items-center gap-1">
-                    <code className="whitespace-nowrap rounded bg-muted px-1.5 py-0.5 text-xs">{ticket}</code>
-                    <Button size="icon" variant="ghost" className="h-7 w-7" onClick={() => onCopy(ticket)} aria-label={`Copy order for ${o.symbol}`}>
-                      <Copy className="h-3.5 w-3.5" />
-                    </Button>
-                  </div>
-                ) : (
-                  <span className="text-xs text-muted-foreground">{qty === 0 ? "No cash left" : "—"}</span>
-                )}
-              </TableCell>
-              <TableCell>
-                <Button size="sm" variant="outline" onClick={() => onBought(o, qty, fillDay)}>
-                  I bought this
-                </Button>
-              </TableCell>
-            </TableRow>
-          );
-        })}
-      </TableBody>
-    </Table>
-  </div>
-);
-
-export const ConnorsCard = ({ orders, active, freeSlots, preliminary, spyRsi2, account, freeCash, onCopy, onBought }: Props) => {
-  const next = sized(orders, account, freeCash);
-  const working = sized(active, account, freeCash);
-  return (
-    <>
-      {active.length > 0 && (
-        <Card>
-          <CardHeader>
-            <CardTitle className="font-['Space_Grotesk']">Working today (placed this morning)</CardTitle>
-            <CardDescription>Connors RSI and Big Drop DAY limit buys from the previous close. If one fills, press I bought this.</CardDescription>
-          </CardHeader>
-          <CardContent>
-            <OrderTable rows={working} onCopy={onCopy} onBought={onBought} fillDay="today" />
-          </CardContent>
-        </Card>
-      )}
-      <Card>
-        <CardHeader>
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <CardTitle className="font-['Space_Grotesk']">Limit buys for the next session (Connors RSI + Big Drop)</CardTitle>
-            {preliminary && <Badge variant="outline">Preliminary: final after 4:15 pm</Badge>}
-          </div>
-          <CardDescription className="font-medium text-foreground">
-            {freeSlots == null ? "Scan to see free slots." : `${freeSlots} of ${R.slots} slots free`}
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="space-y-3">
-          {account == null && orders.length > 0 && (
-            <p className="text-sm text-amber-700 dark:text-amber-400">Enter your account size above to see share quantities.</p>
-          )}
-          {orders.length === 0 ? (
-            <p className="font-medium">
-              No Connors RSI or Big Drop signal today.
-              {spyRsi2 != null && spyRsi2 >= R.crSpyMax && ` (Connors needs the market oversold: SPY RSI(2) is ${num(spyRsi2, 1)}.)`}
-            </p>
-          ) : (
-            <OrderTable rows={next} onCopy={onCopy} onBought={onBought} fillDay="next" />
-          )}
-          <p className="text-sm text-muted-foreground">
-            Place these after 4:15 pm or before the next open, as DAY limit orders. Most won't fill. When one fills, press{" "}
-            <strong className="text-foreground">I bought this</strong>, then put in a good-till-cancelled sell limit at the target My positions shows
-            (Connors: fill + 0.3 x ATR, sell at the close of day 5; Big Drop: fill + 0.2 x ATR, sell at the close of day 10). There is no stop.
-          </p>
-        </CardContent>
-      </Card>
-    </>
-  );
-};
 
 // ---------- guide (content as given by the owner, 15 Dec 2026) ----------
 const RULES: [string, string, string][] = [

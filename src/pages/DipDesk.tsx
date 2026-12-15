@@ -19,7 +19,8 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { useToast } from "@/hooks/use-toast";
 import { AlertTriangle, Copy, Loader2, Pencil, RefreshCw, Trash2 } from "lucide-react";
 import { R, connorsStatus, exits, nextSession, positionStatus, shares, type Candidate, type ConnorsOrder, type Kind, type Option, type Row, type Trade } from "@/lib/wdsEngine";
-import { ConnorsCard, ConnorsGuide, KIND_LABEL, StrategyBadge } from "@/components/dipdesk/Connors";
+import { ConnorsGuide, KIND_LABEL, StrategyBadge } from "@/components/dipdesk/Connors";
+import { Section, TradeTable, WithWaiting, limitRows, type TradeRow } from "@/components/dipdesk/TodayTrades";
 import {
   COMMISSION, bothTimes, clockBoth, fetchLive, marketOpen, num, nyClock, nyNow, pct, periodStart, shareCount, summarize, usd, vol, type LiveQuote, type Summary,
 } from "@/lib/dipDesk";
@@ -307,6 +308,43 @@ const Desk = ({ userId, now, toast }: { userId: string; now: Date; toast: ToastF
             ? "Buy now with a plain LIMIT day order, only on rows marked Signal now"
             : "Too late for new orders today.";
 
+  // ---------- rows for the Today's trades box ----------
+  const freeCash = account != null ? account - open.reduce((x, p) => x + p.entry_price * p.shares, 0) : 0;
+  const spyRsi2 = states.get("SPY")?.at(-1)?.rsi2 ?? null;
+  const limitPrelim = !!res && (res.preliminary || (res.session === t.date && !t.weekend && t.hm < 1615));
+  const wdsRows: TradeRow[] = orders.rows.map(({ c, qty, room, dead, target, stop }) => {
+    const lim = `$${c.limit.toFixed(2)}`;
+    const ticket = !qty || dead || phase === "wait" || (phase === "limit" && !c.qualifies)
+      ? ""
+      : phase === "limit"
+        ? `BUY ${shareCount(qty)} ${c.symbol}, limit ${lim}, day order`
+        : `BUY ${shareCount(qty)} ${c.symbol}, limit-on-close at ${lim}`;
+    return {
+      key: `WDS-${c.symbol}`,
+      kind: "WDS",
+      symbol: c.symbol,
+      book: c.book,
+      tag: { label: c.qualifies ? "Signal now" : dead ? "Didn't qualify" : "Close to a signal", strong: c.qualifies },
+      detail: `Now ${usd(c.price)} · IBS ${num(c.ibs)} · RSI(2) ${num(c.rsi2, 1)} · last week ${num(c.wk, 1)} · avg vol ${vol(c.adv)}`,
+      buy: c.limit,
+      qty: dead ? null : qty,
+      noQty: dead ? "—" : !room ? "No room" : undefined,
+      target,
+      stop,
+      sellBy: `Day ${R.maxDays}`,
+      ticket,
+      note: dead ? "Didn't qualify at the close" : undefined,
+      onBought: () => setForm({ mode: "buy", strategy: "WDS", symbol: c.symbol, price: c.limit.toFixed(2), shares: qty ? String(qty) : "", date: t.date, atr: String(Number(c.atr.toFixed(4))) }),
+    };
+  });
+  const buyLimit = (fillDay: "today" | "next") => (o: ConnorsOrder, qty: number | null) =>
+    setForm({
+      mode: "buy", strategy: o.kind, symbol: o.symbol, price: o.limit.toFixed(2), shares: qty ? String(qty) : "",
+      date: fillDay === "today" || (res && res.session < t.date) ? t.date : nextSession(res!.session), atr: String(Number(o.atr.toFixed(4))),
+    });
+  const activeRows = limitRows(res?.connorsActive ?? [], account, freeCash, buyLimit("today"));
+  const nextRows = limitRows(res?.connorsNext ?? [], account, freeCash, buyLimit("next"));
+
   const copy = async (text: string) => {
     try {
       await navigator.clipboard.writeText(text);
@@ -401,144 +439,83 @@ const Desk = ({ userId, now, toast }: { userId: string; now: Date; toast: ToastF
         )}
       </Card>
 
-      {/* Today's orders */}
+      {/* Today's trades: every strategy in one box */}
       <Card>
-        <CardHeader>
-          <CardTitle className="font-['Space_Grotesk']">Today's orders</CardTitle>
-          <CardDescription className="font-medium text-foreground">{status}</CardDescription>
-          {sessionToday && (
-            <div className="flex flex-wrap items-center gap-3 text-sm">
-              <label className="flex items-center gap-2">
-                <Switch checked={liveOn} onCheckedChange={setLiveOn} aria-label="Live prices" />
-                Live
-              </label>
-              {liveOn && liveWindow && live && !liveFailed && (
-                <span className="flex items-center gap-2 text-green-700 dark:text-green-400">
-                  <span className="relative flex h-2.5 w-2.5">
-                    <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-green-500 opacity-75" />
-                    <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-green-500" />
-                  </span>
-                  Live, updated {nyClock(live.at)}
-                </span>
-              )}
-              {liveOn && liveWindow && liveFailed && (
-                <span className="text-amber-700 dark:text-amber-400">Live update failed, last good at {live ? nyClock(live.at) : "—"}</span>
-              )}
-              {liveOn && liveWindow && !live && !liveFailed && <span className="text-muted-foreground">Live: loading…</span>}
-              {(!liveWindow || !liveOn) && (
-                <span className="text-muted-foreground">Prices update by themselves from 3:30 to 4:00 pm New York time.</span>
-              )}
-            </div>
-          )}
-          <p className="text-sm text-muted-foreground">
-            Use <strong className="text-foreground">limit-on-close</strong> orders at the limit price shown, never market-on-close. The limit only fills if the
-            close is low enough in the day's range, so "Close to a signal" rows buy only if they turn into real signals by the close.
-          </p>
+        <CardHeader className="space-y-3">
+          <CardTitle className="font-['Space_Grotesk']">Today's trades</CardTitle>
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+            {[
+              ["Account", account == null ? "Not set" : usd(account, 0)],
+              ["Your open positions", `${open.length} of ${R.slots}`],
+              ["Free slots", `${Math.max(0, R.slots - open.length)}`],
+              ["Free cash", account == null ? "—" : usd(Math.max(0, freeCash), 0)],
+            ].map(([k, v]) => (
+              <div key={k} className="rounded-md border p-2">
+                <p className="text-xs text-muted-foreground">{k}</p>
+                <p className="font-semibold tabular-nums">{v}</p>
+              </div>
+            ))}
+          </div>
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
+            <span className="flex items-center gap-1.5"><StrategyBadge kind="WDS" /> buy at today's close, target + stop, sell by day {R.maxDays}</span>
+            <span className="flex items-center gap-1.5"><StrategyBadge kind="Connors" /> next-day limit buy, fixed target, no stop, day {R.crDays}</span>
+            <span className="flex items-center gap-1.5"><StrategyBadge kind="BigDrop" /> next-day limit buy, fixed target, no stop, day {R.bgDays}</span>
+          </div>
+          {account == null && <p className="text-sm text-amber-700 dark:text-amber-400">Enter your account size above to see share quantities.</p>}
         </CardHeader>
-        <CardContent className="space-y-3">
-          {!res ? (
-            <p className="text-sm text-muted-foreground">No scan yet. Press Scan now.</p>
-          ) : !sessionToday ? null : account == null ? (
-            <p className="text-sm text-amber-700 dark:text-amber-400">Enter your account size above to see share quantities.</p>
-          ) : null}
-          {res && sessionToday && (
-            <>
-              {!res.candidates.some((c) => c.qualifies) && <p className="font-medium">No trades today</p>}
-              {orders.rows.length > 0 && (
-                <div className="overflow-x-auto">
-                  <Table className="min-w-[1100px] [&_td]:whitespace-nowrap [&_th]:whitespace-nowrap">
-                    <TableHeader>
-                      <TableRow>
-                        <TableHead>Symbol</TableHead>
-                        <TableHead className="text-right">Price now</TableHead>
-                        <TableHead className="text-right">Avg volume</TableHead>
-                        <TableHead className="text-right">IBS</TableHead>
-                        <TableHead className="text-right">RSI(2)</TableHead>
-                        <TableHead className="text-right">Last week RSI(2)</TableHead>
-                        <TableHead className="text-right">Limit price</TableHead>
-                        <TableHead className="text-right">Shares</TableHead>
-                        <TableHead className="text-right">Dollars needed</TableHead>
-                        <TableHead className="text-right">Est. target</TableHead>
-                        <TableHead className="text-right">Est. stop</TableHead>
-                        <TableHead>Order to copy</TableHead>
-                        <TableHead />
-                      </TableRow>
-                    </TableHeader>
-                    <TableBody>
-                      {orders.rows.map(({ c, qty, room, dead, target, stop }) => {
-                        const lim = `$${c.limit.toFixed(2)}`;
-                        const ticket = !qty || dead || phase === "wait" || (phase === "limit" && !c.qualifies)
-                          ? ""
-                          : phase === "limit"
-                            ? `BUY ${shareCount(qty)} ${c.symbol}, limit ${lim}, day order`
-                            : `BUY ${shareCount(qty)} ${c.symbol}, limit-on-close at ${lim}`;
-                        return (
-                          <TableRow key={c.symbol}>
-                            <TableCell>
-                              <div className="font-semibold">{c.symbol}</div>
-                              <div className="flex flex-wrap items-center gap-1">
-                                <Badge variant={c.qualifies ? "default" : "outline"}>{c.qualifies ? "Signal now" : dead ? "Didn't qualify" : "Close to a signal"}</Badge>
-                                <span className="text-xs text-muted-foreground">{c.book}</span>
-                              </div>
-                            </TableCell>
-                            <TableCell className="text-right tabular-nums">{usd(c.price)}</TableCell>
-                            <TableCell className="text-right tabular-nums">{vol(c.adv)}</TableCell>
-                            <TableCell className="text-right tabular-nums">{num(c.ibs)}</TableCell>
-                            <TableCell className="text-right tabular-nums">{num(c.rsi2, 1)}</TableCell>
-                            <TableCell className="text-right tabular-nums">{num(c.wk, 1)}</TableCell>
-                            <TableCell className="text-right font-semibold tabular-nums">{usd(c.limit)}</TableCell>
-                            {dead ? (
-                              <TableCell colSpan={2} className="text-right text-muted-foreground">—</TableCell>
-                            ) : !room ? (
-                              <TableCell colSpan={2} className="text-right text-muted-foreground">No room</TableCell>
-                            ) : (
-                              <>
-                                <TableCell className="text-right font-semibold tabular-nums">{qty == null ? "—" : shareCount(qty)}</TableCell>
-                                <TableCell className="text-right tabular-nums">{qty == null ? "—" : usd(qty * c.limit)}</TableCell>
-                              </>
-                            )}
-                            <TableCell className="text-right tabular-nums text-green-600">{usd(target)}</TableCell>
-                            <TableCell className="text-right tabular-nums text-red-600">{usd(stop)}</TableCell>
-                            {dead ? (
-                              <TableCell colSpan={2} className="text-sm font-medium text-muted-foreground">Didn't qualify at the close</TableCell>
-                            ) : (
-                            <>
-                            <TableCell>
-                              {ticket ? (
-                                <div className="flex items-center gap-1">
-                                  <code className="whitespace-nowrap rounded bg-muted px-1.5 py-0.5 text-xs">{ticket}</code>
-                                  <Button size="icon" variant="ghost" className="h-7 w-7" onClick={() => void copy(ticket)} aria-label={`Copy order for ${c.symbol}`}>
-                                    <Copy className="h-3.5 w-3.5" />
-                                  </Button>
-                                </div>
-                              ) : (
-                                <span className="text-xs text-muted-foreground">—</span>
-                              )}
-                            </TableCell>
-                            <TableCell>
-                              <Button
-                                size="sm"
-                                variant="outline"
-                                onClick={() =>
-                                  setForm({
-                                    mode: "buy", symbol: c.symbol, price: c.limit.toFixed(2), shares: qty ? String(qty) : "", date: t.date, atr: String(Number(c.atr.toFixed(4))),
-                                  })
-                                }
-                              >
-                                I bought this
-                              </Button>
-                            </TableCell>
-                            </>
-                            )}
-                          </TableRow>
-                        );
-                      })}
-                    </TableBody>
-                  </Table>
+        <CardContent className="space-y-5">
+          <Section
+            n={1}
+            title="Buy at today's close (WDS)"
+            right={
+              sessionToday && (
+                <div className="flex flex-wrap items-center gap-3 text-sm">
+                  <label className="flex items-center gap-2">
+                    <Switch checked={liveOn} onCheckedChange={setLiveOn} aria-label="Live prices" />
+                    Live
+                  </label>
+                  {liveOn && liveWindow && live && !liveFailed && (
+                    <span className="flex items-center gap-2 text-green-700 dark:text-green-400">
+                      <span className="relative flex h-2.5 w-2.5">
+                        <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-green-500 opacity-75" />
+                        <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-green-500" />
+                      </span>
+                      Live, updated {nyClock(live.at)}
+                    </span>
+                  )}
+                  {liveOn && liveWindow && liveFailed && (
+                    <span className="text-amber-700 dark:text-amber-400">Live update failed, last good at {live ? nyClock(live.at) : "—"}</span>
+                  )}
+                  {liveOn && liveWindow && !live && !liveFailed && <span className="text-muted-foreground">Live: loading…</span>}
+                  {(!liveWindow || !liveOn) && <span className="text-xs text-muted-foreground">Prices update by themselves 3:30 to 4:00 pm New York.</span>}
                 </div>
-              )}
+              )
+            }
+            sub={
+              res && sessionToday ? (
+                <div className="space-y-1">
+                  <p className="font-medium">{status}</p>
+                  <p className="text-sm text-muted-foreground">
+                    Use <strong className="text-foreground">limit-on-close</strong> orders at the buy price shown, never market-on-close. The limit only fills if the
+                    close is low enough in the day's range, so "Close to a signal" rows buy only if they turn into real signals by the close.
+                  </p>
+                  {!res.candidates.some((c) => c.qualifies) && orders.rows.length > 0 && <p className="text-sm font-medium">No signal yet. These are close to one.</p>}
+                </div>
+              ) : null
+            }
+            empty={
+              !res ? "No scan yet. Press Scan now."
+                : !sessionToday ? "No close buys: the market is closed today (weekend or holiday), or today's session hasn't started."
+                : orders.rows.length === 0 ? "No trades today."
+                : null
+            }
+          >
+            <TradeTable rows={wdsRows} onCopy={(x) => void copy(x)} />
+          </Section>
+          {res && sessionToday && (orders.skipped.length > 0 || (t.hm >= 1600 && !res.preliminary)) && (
+            <div className="space-y-3">
               {orders.skipped.length > 0 && (
-                <p className="text-xs text-muted-foreground">Skipped: {orders.skipped.map((s) => `${s.symbol} (${s.why})`).join(", ")}</p>
+                <p className="text-xs text-muted-foreground">Skipped: {orders.skipped.map((x) => `${x.symbol} (${x.why})`).join(", ")}</p>
               )}
               {t.hm >= 1600 && !res.preliminary && (
                 <div className="space-y-2 rounded-md border p-3">
@@ -549,6 +526,7 @@ const Desk = ({ userId, now, toast }: { userId: string; now: Date; toast: ToastF
                     <div className="flex flex-wrap gap-2">
                       {res.confirmed.map((c) => (
                         <div key={c.symbol} className="flex items-center gap-2 rounded-md bg-muted px-2 py-1 text-sm">
+                          <StrategyBadge kind="WDS" />
                           <span>
                             {c.symbol} (close {usd(c.price)}, IBS {num(c.ibs)}, RSI(2) {num(c.rsi2, 1)})
                           </span>
@@ -557,7 +535,7 @@ const Desk = ({ userId, now, toast }: { userId: string; now: Date; toast: ToastF
                             variant="outline"
                             className="h-7"
                             onClick={() =>
-                              setForm({ mode: "buy", symbol: c.symbol, price: c.price.toFixed(2), shares: "", date: res.session, atr: String(Number(c.atr.toFixed(4))) })
+                              setForm({ mode: "buy", strategy: "WDS", symbol: c.symbol, price: c.price.toFixed(2), shares: "", date: res.session, atr: String(Number(c.atr.toFixed(4))) })
                             }
                           >
                             I bought this
@@ -569,30 +547,41 @@ const Desk = ({ userId, now, toast }: { userId: string; now: Date; toast: ToastF
                   <p className="text-xs text-muted-foreground">Only for buys filled at the close. Enter your real fill price and shares.</p>
                 </div>
               )}
-            </>
+            </div>
           )}
-          {res && res.stale.length > 0 && (
-            <p className="text-xs text-muted-foreground">Not on today's session: {res.stale.join(", ")}</p>
-          )}
+
+          <Section
+            n={2}
+            title="DAY limit orders working today (Connors RSI, Big Drop)"
+            sub={<p className="text-sm text-muted-foreground">Placed this morning from the previous close. If one fills, press I bought this and put in the sell target as a good-till-cancelled limit.</p>}
+            empty={activeRows.length === 0 ? "No Connors RSI or Big Drop orders working today." : null}
+          >
+            <TradeTable rows={activeRows} onCopy={(x) => void copy(x)} />
+          </Section>
+
+          <Section
+            n={3}
+            title="DAY limit orders for the next session (Connors RSI, Big Drop)"
+            right={limitPrelim ? <Badge variant="outline">Preliminary: final after 4:15 pm</Badge> : undefined}
+            sub={
+              <p className="text-sm text-muted-foreground">
+                {res?.freeSlots != null && <strong className="text-foreground">{res.freeSlots} of {R.slots} slots free. </strong>}
+                Place these after 4:15 pm or before the next open, as DAY limit orders. Most won't fill. When one fills, press{" "}
+                <strong className="text-foreground">I bought this</strong>, then put in a good-till-cancelled sell limit at the target My positions shows
+                (Connors: fill + 0.3 x ATR, sell at the close of day 5; Big Drop: fill + 0.2 x ATR, sell at the close of day 10). There is no stop.
+              </p>
+            }
+            empty={
+              nextRows.length > 0 ? null
+                : `No Connors RSI or Big Drop signal today.${spyRsi2 != null && spyRsi2 >= R.crSpyMax ? ` (Connors needs the market oversold: SPY RSI(2) is ${num(spyRsi2, 1)}.)` : ""}`
+            }
+          >
+            <WithWaiting rows={nextRows} onCopy={(x) => void copy(x)} />
+          </Section>
+          {res && res.stale.length > 0 && <p className="text-xs text-muted-foreground">Not on today's session: {res.stale.join(", ")}</p>}
         </CardContent>
       </Card>
 
-      <ConnorsCard
-        orders={res?.connorsNext ?? []}
-        active={res?.connorsActive ?? []}
-        freeSlots={res?.freeSlots ?? null}
-        preliminary={!!res && (res.preliminary || (res.session === t.date && !t.weekend && t.hm < 1615))}
-        spyRsi2={states.get("SPY")?.at(-1)?.rsi2 ?? null}
-        account={account}
-        freeCash={account != null ? account - open.reduce((s, p) => s + p.entry_price * p.shares, 0) : 0}
-        onCopy={(text) => void copy(text)}
-        onBought={(o, qty, fillDay) =>
-          setForm({
-            mode: "buy", strategy: o.kind, symbol: o.symbol, price: o.limit.toFixed(2), shares: qty ? String(qty) : "",
-            date: fillDay === "today" || (res && res.session < t.date) ? t.date : nextSession(res!.session), atr: String(Number(o.atr.toFixed(4))),
-          })
-        }
-      />
       <ConnorsGuide />
 
       <AllStocks res={res} onRefreshed={load} toast={toast} />
@@ -896,7 +885,7 @@ const AllStocks = ({ res, onRefreshed, toast }: { res: ScanResult | undefined; o
                 {o.group === "other" ? (
                   <span className="text-muted-foreground">View only: not traded</span>
                 ) : o.tradable ? (
-                  <span className="font-medium text-primary">In Today's orders</span>
+                  <span className="font-medium text-primary">In Today's trades</span>
                 ) : (
                   <span className="text-muted-foreground">Not in today's top picks</span>
                 )}
