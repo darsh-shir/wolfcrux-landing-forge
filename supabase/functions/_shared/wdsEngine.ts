@@ -1,25 +1,31 @@
-// Weekly Dip Scalp (BASE v2) + Connors RSI add-on engine. Pure functions, no imports. Used by BOTH the edge function and the page. Do not change the rules.
+// Weekly Dip Scalp (BASE v2) + Connors RSI + Big Drop engine. Pure functions, no imports. Used by BOTH the edge function and the page. Do not change the rules.
 // Connors RSI (added 2026-12-15, optimised: streak RSI(3), +0.3 ATR, 5 days): signal = Connors RSI < 10 at the close (S&P 500 stocks and ETFs, price > $5, > $20M traded that day or an ETF).
 // Next session: DAY limit buy 6% below the signal close (fill = lower of the open and the limit). Sell limit at fill + 0.3 x ATR; if not sold
 // by the close of day 5, sell at the close. No stop. It shares the 8 slots with WDS and fills during the day, so it takes free slots first.
 export type Book = "ETF" | "stock";
 export interface Bar { d: string; o: number; h: number; l: number; c: number; v?: number }
 // adv = average daily volume (shares) over the last 50 sessions, null if no volume data
+// Big Drop (added 2026-12-15, ADDON_HUNT_ROUND1.md): signal = closed more than 5% below the previous close and above the 200-day SMA (same universe and
+// liquidity as Connors). Next session: DAY limit buy 4% below the signal close. Sell limit at fill + 0.2 x ATR; else sell at the close of day 10. No stop.
+// Limit orders for a session: Connors first (lowest Connors RSI), then Big Drop (lowest RSI(2)); one order per stock (Connors wins).
 // crsi = Connors RSI (0-100), null until 101 bars of history
 export interface Row extends Bar { ibs: number | null; atr: number; sma200: number | null; rsi2: number | null; wk: number | null; adv: number | null; crsi: number | null }
 export interface SymState { symbol: string; book: Book; rows: Row[] }
 // target = sell target for the NEXT session (rises with interest); interest = $ per share paid so far; ret is AFTER interest
-export type Kind = "WDS" | "Connors";
-export interface Trade { kind: Kind; symbol: string; book: Book; bought: string; buy: number; atr: number; target: number; stop: number; days: number; sold: string | null; sell: number; result: string; ret: number; interest: number }
+export type Kind = "WDS" | "Connors" | "BigDrop";
+// maxDays: Connors/BigDrop time limit (sell at that day's close)
+export interface Trade { kind: Kind; maxDays?: number; symbol: string; book: Book; bought: string; buy: number; atr: number; target: number; stop: number; days: number; sold: string | null; sell: number; result: string; ret: number; interest: number }
 // target / stop: for a buy at `price` today (target includes the first night's interest)
 export interface Candidate { symbol: string; book: Book; price: number; ibs: number; rsi2: number; wk: number; atr: number; limit: number; qualifies: boolean; adv: number | null; target: number; stop: number }
 export interface Option extends Candidate { group: "sp500" | "other"; tradable: boolean }
 // Connors RSI limit buy for a session. place = true while slots are free (lowest Connors RSI first); target assumes a fill at the limit.
-export interface ConnorsOrder { symbol: string; book: Book; crsi: number; close: number; limit: number; atr: number; target: number; place: boolean }
+// kind: "Connors" or "BigDrop"; move = the signal day's % change (e.g. -0.062); maxDays = sell at the close of this day if the target isn't hit.
+export interface ConnorsOrder { kind: Kind; symbol: string; book: Book; crsi: number | null; rsi2: number | null; move: number; close: number; limit: number; atr: number; target: number; maxDays: number; place: boolean }
 
 export const R = { ibsEtf: 0.10, ibsStock: 0.05, wkMax: 15, perDay: 2, slots: 8, tp: 0.15, sl: 7, maxDays: 20, bdDays: 10, bdAtr: 2, bdLook: 3, volTarget: 0.0225, lo: 0.5, hi: 1.5, comm: 0.014, minAdv: 500_000, interestMonth: 0.015, watchIbs: 0.20, watchPerBook: 5,
   crMax: 10, crLimit: 0.06, crTp: 0.3, crDays: 5, crMinPx: 5, crMinDollars: 20_000_000,
-  crSpyMax: 30 };   // market filter: Connors signals only when SPY daily RSI(2) < crSpyMax (30 = on, 100 = off). ON since 2026-12-15
+  crSpyMax: 30,
+  bgDrop: 0.05, bgLimit: 0.04, bgTp: 0.2, bgDays: 10 };   // market filter: Connors signals only when SPY daily RSI(2) < crSpyMax (30 = on, 100 = off). ON since 2026-12-15
 export const ETFS = ["SPY","QQQ","IWM","DIA","XLF","XLK","XLE","XLV","XLY","XLP","XLI","XLB","XLU","XLRE","XLC","SMH","XBI","XHB","XRT","KRE"];
 
 function rsi2Of(c: number[]): (number | null)[] {
@@ -80,6 +86,8 @@ const isSetup = (r: Row, book: Book) => eligible(r, book) && (r.ibs as number) <
 
 /** Connors RSI signal on a final daily bar (rows saved before 2026-12-15 have no crsi -> no signal). */
 const crSignal = (r: Row, book: Book) => r.crsi !== null && r.crsi !== undefined && r.crsi < R.crMax && r.atr > 0 && r.c > R.crMinPx && (book === "ETF" || r.c * (r.v ?? 0) > R.crMinDollars);
+/** Big Drop signal: needs the previous row (prev) for the day's % change. */
+const bgSignal = (r: Row, prev: Row | undefined, book: Book) => !!prev && prev.c > 0 && r.c / prev.c - 1 < -R.bgDrop && r.sma200 !== null && r.c > r.sma200 && r.atr > 0 && r.c > R.crMinPx && (book === "ETF" || r.c * (r.v ?? 0) > R.crMinDollars);
 /** Shares for one position. freeCash = account minus everything already invested. */
 export function shares(account: number, price: number, atr: number, freeCash: number): number {
   if (!(account > 0 && price > 0 && atr > 0)) return 0;
@@ -111,14 +119,16 @@ export function positionStatus(rows: Row[], buyDate: string, entry: number, atr:
   return { ...e, target: targetOn(entry, atr, buyDate, nextSession(asOf)), interest: interestPerShare(entry, buyDate, asOf), days, price: last?.c ?? entry, action };
 }
 
-/** Connors RSI position you really hold: sell limit = entry + 0.3 ATR (fixed), sell at the close of day 5. No stop. */
-export function connorsStatus(rows: Row[], buyDate: string, entry: number, atr: number) {
-  const after = rows.filter(r => r.d >= buyDate), days = after.filter(r => r.d > buyDate).length, target = entry + R.crTp * atr, last = after[after.length - 1];
+/** Connors RSI or Big Drop position you really hold: fixed sell limit (Connors entry + 0.3 ATR, Big Drop + 0.2 ATR), sell at the close of
+ *  day 5 (Connors) or day 10 (Big Drop). No stop. kind defaults to Connors. */
+export function connorsStatus(rows: Row[], buyDate: string, entry: number, atr: number, kind: Kind = "Connors") {
+  const tp = kind === "BigDrop" ? R.bgTp : R.crTp, maxDays = kind === "BigDrop" ? R.bgDays : R.crDays;
+  const after = rows.filter(r => r.d >= buyDate), days = after.filter(r => r.d > buyDate).length, target = entry + tp * atr, last = after[after.length - 1];
   let action = "Hold";
   if (after.some(r => r.d > buyDate ? r.h >= target : r.c >= target)) action = "Target reached: check your order";
-  else if (days >= R.crDays) action = `Sell at the close: day ${R.crDays}`;
+  else if (days >= maxDays) action = `Sell at the close: day ${maxDays}`;
   const asOf = last?.d ?? buyDate;
-  return { target, stop: null, interest: interestPerShare(entry, buyDate, asOf), days, price: last?.c ?? entry, action };
+  return { target, stop: null, interest: interestPerShare(entry, buyDate, asOf), days, maxDays, price: last?.c ?? entry, action };
 }
 
 /** Whole scan. states = every symbol's recent rows (about 45 sessions). preliminary = today's bar isn't final yet.
@@ -129,10 +139,19 @@ export function runScan(states: SymState[], preliminary: boolean, others: SymSta
   const by = new Map(states.map(s => [s.symbol, new Map(s.rows.map((r, i) => [r.d, i]))]));
   const st = new Map(states.map(s => [s.symbol, s]));
   const open = new Map<string, Trade>(), trades: Trade[] = [];
-  let pend: { symbol: string; book: Book; r: Row }[] = [];          // Connors RSI limit orders for the current session (from the previous close)
+  type Lim = { kind: Kind; symbol: string; book: Book; r: Row; prev: Row | undefined; lim: number; tp: number; maxDays: number };
+  let pend: Lim[] = [];                                    // Connors + Big Drop limit orders for the current session (from the previous close)
   const spyRsi = new Map(spy.rows.map(r => [r.d, r.rsi2 ?? 100]));
   const crPicks = (d: string) => (spyRsi.get(d) ?? 100) >= R.crSpyMax ? [] : states.flatMap(s => { const i = by.get(s.symbol)!.get(d); if (i === undefined) return []; const r = s.rows[i]; return crSignal(r, s.book) ? [{ symbol: s.symbol, book: s.book, r }] : []; })
     .sort((a, b) => (a.r.crsi as number) - (b.r.crsi as number) || a.symbol.localeCompare(b.symbol));
+  const limPicks = (d: string): Lim[] => {
+    const c: Lim[] = crPicks(d).map(x => ({ kind: "Connors", ...x, prev: undefined, lim: R.crLimit, tp: R.crTp, maxDays: R.crDays }));
+    const inC = new Set(c.map(x => x.symbol));
+    const b: Lim[] = states.flatMap(s => { const i = by.get(s.symbol)!.get(d); if (i === undefined || i === 0 || inC.has(s.symbol)) return []; const r = s.rows[i], prev = s.rows[i - 1];
+      return bgSignal(r, prev, s.book) ? [{ kind: "BigDrop" as Kind, symbol: s.symbol, book: s.book, r, prev, lim: R.bgLimit, tp: R.bgTp, maxDays: R.bgDays }] : []; })
+      .sort((x, y) => (x.r.rsi2 ?? 100) - (y.r.rsi2 ?? 100) || x.symbol.localeCompare(y.symbol));
+    return [...c, ...b];
+  };
   const cmp = (a: { rsi2: number; symbol: string }, b: { rsi2: number; symbol: string }) => a.rsi2 - b.rsi2 || a.symbol.localeCompare(b.symbol);
   const picks = (d: string, skip: (s: string) => boolean) => {
     const all = states.flatMap(s => { const i = by.get(s.symbol)!.get(d); if (i === undefined || skip(s.symbol)) return []; const r = s.rows[i]; return isSetup(r, s.book) ? [{ symbol: s.symbol, book: s.book, r, rsi2: r.rsi2 as number }] : []; }).sort(cmp);
@@ -145,9 +164,9 @@ export function runScan(states: SymState[], preliminary: boolean, others: SymSta
       const i = by.get(sym)!.get(d); if (i === undefined) continue;
       const rows = st.get(sym)!.rows, b = rows[i]; p.days++;
       let px: number | null = null, why = "";
-      if (p.kind === "Connors") {                          // fixed target, no stop, day 5
+      if (p.kind !== "WDS") {                              // Connors / Big Drop: fixed target, no stop, time limit
         if (b.h >= p.target) { px = Math.max(b.o, p.target); why = b.o >= p.target ? "Target (opened above)" : "Target"; }
-        else if (p.days >= R.crDays) { px = b.c; why = "Time limit"; }
+        else if (p.days >= (p.maxDays ?? R.crDays)) { px = b.c; why = "Time limit"; }
         if (px !== null) { const it = interestPerShare(p.buy, p.bought, d); trades.push({ ...p, sold: d, sell: px, result: why, interest: it, ret: (px - it) / p.buy - 1 }); open.delete(sym); gone.add(sym); }
         continue;
       }
@@ -160,15 +179,15 @@ export function runScan(states: SymState[], preliminary: boolean, others: SymSta
       else if (p.days >= R.maxDays) { px = b.c; why = "Time limit"; }
       if (px !== null) { const it = interestPerShare(p.buy, p.bought, d); trades.push({ ...p, sold: d, sell: px, result: why, interest: it, ret: (px - it) / p.buy - 1 }); open.delete(sym); gone.add(sym); }
     }
-    for (const x of pend) {                                // Connors RSI limit buys fill during the day, before the WDS close buys
+    for (const x of pend) {                                // Connors / Big Drop limit buys fill during the day, before the WDS close buys
       const i = by.get(x.symbol)!.get(d); if (i === undefined || open.has(x.symbol) || gone.has(x.symbol) || open.size >= R.slots) continue;
-      const b = st.get(x.symbol)!.rows[i], lim = x.r.c * (1 - R.crLimit); if (b.l > lim) continue;
-      const buy = Math.min(b.o, lim), target = buy + R.crTp * x.r.atr;
-      const t: Trade = { kind: "Connors", symbol: x.symbol, book: x.book, bought: d, buy, atr: x.r.atr, target, stop: 0, days: 0, sold: null, sell: b.c, result: "Open", ret: 0, interest: 0 };
+      const b = st.get(x.symbol)!.rows[i], lim = x.r.c * (1 - x.lim); if (b.l > lim) continue;
+      const buy = Math.min(b.o, lim), target = buy + x.tp * x.r.atr;
+      const t: Trade = { kind: x.kind, maxDays: x.maxDays, symbol: x.symbol, book: x.book, bought: d, buy, atr: x.r.atr, target, stop: 0, days: 0, sold: null, sell: b.c, result: "Open", ret: 0, interest: 0 };
       if (b.c >= target) { trades.push({ ...t, sold: d, sell: b.c, result: "Target (same day)", ret: b.c / buy - 1 }); gone.add(x.symbol); }
       else open.set(x.symbol, t);
     }
-    pend = crPicks(d);
+    pend = limPicks(d);
     for (const x of picks(d, s => open.has(s) || gone.has(s))) {
       if (open.size >= R.slots) break;
       const e = exits(x.r.c, x.r.atr, d);
@@ -176,13 +195,14 @@ export function runScan(states: SymState[], preliminary: boolean, others: SymSta
     }
   }
   const openNow = [...open.values()].map(p => { const rows = st.get(p.symbol)!.rows, last = rows[rows.length - 1], it = interestPerShare(p.buy, p.bought, last.d);
-    return { ...p, sell: last.c, interest: it, ret: (last.c - it) / p.buy - 1, target: p.kind === "Connors" ? p.target : targetOn(p.buy, p.atr, p.bought, nextSession(last.d)) }; });
+    return { ...p, sell: last.c, interest: it, ret: (last.c - it) / p.buy - 1, target: p.kind !== "WDS" ? p.target : targetOn(p.buy, p.atr, p.bought, nextSession(last.d)) }; });
   // Connors RSI orders. connorsActive = orders working in the CURRENT session (from the previous close; already placed this morning).
   // connorsNext = orders for the NEXT session from the latest close (preliminary until 4:00 pm). place = a slot is free for it now.
   const free = R.slots - openNow.length, held = new Set(openNow.map(p => p.symbol));
-  const toO = (x: { symbol: string; book: Book; r: Row }, k: number): ConnorsOrder => { const limit = Math.floor(x.r.c * (1 - R.crLimit) * 100) / 100;
-    return { symbol: x.symbol, book: x.book, crsi: x.r.crsi as number, close: x.r.c, limit, atr: x.r.atr, target: limit + R.crTp * x.r.atr, place: k < free }; };
-  const connorsNext = crPicks(session).filter(x => !held.has(x.symbol)).map(toO);
+  const toO = (x: Lim, k: number): ConnorsOrder => { const limit = Math.floor(x.r.c * (1 - x.lim) * 100) / 100, i = by.get(x.symbol)!.get(x.r.d)!, prev = st.get(x.symbol)!.rows[i - 1];
+    return { kind: x.kind, symbol: x.symbol, book: x.book, crsi: x.r.crsi ?? null, rsi2: x.r.rsi2 ?? null, move: prev ? x.r.c / prev.c - 1 : 0, close: x.r.c, limit, atr: x.r.atr, target: limit + x.tp * x.r.atr, maxDays: x.maxDays, place: k < free }; };
+  // connorsNext / connorsActive hold BOTH Connors and Big Drop orders (see kind), Connors first.
+  const connorsNext = limPicks(session).filter(x => !held.has(x.symbol)).map(toO);
   const connorsActive = preliminary ? pend.filter(x => !held.has(x.symbol)).map(toO) : [];
   const today = states.flatMap(s => { const r = s.rows[s.rows.length - 1]; return r && r.d === session && eligible(r, s.book) ? [{ symbol: s.symbol, book: s.book, r }] : []; });
   const toC = (x: { symbol: string; book: Book; r: Row }): Candidate => { const limit = Math.floor((x.r.l + ibsLim(x.book) * (x.r.h - x.r.l)) * 100) / 100, px = Math.min(x.r.c, limit);
