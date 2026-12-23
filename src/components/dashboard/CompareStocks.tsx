@@ -1,4 +1,5 @@
 import { useState, useCallback, useEffect, useMemo } from "react";
+import { fetchDailyBars } from "@/lib/yahooHistory";
 import { formatIndian, fmtAmt } from "@/lib/utils";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -18,8 +19,6 @@ import {
   Legend,
 } from "recharts";
 
-const PROXY_URL =
-  "https://wolfcrux-market-proxy.pc-shiroiya25.workers.dev/?url=";
 
 const COLORS = [
   "hsl(217, 91%, 60%)",
@@ -123,47 +122,18 @@ const CompareStocks = () => {
   const fetchStock = useCallback(
     async (sym: string, daysBack: number): Promise<StockEntry | null> => {
       try {
-        const url = encodeURIComponent(
-          `https://www.tipranks.com/api/stocks/getHistoricalPriceExtended?daysBack=${daysBack}&name=${sym}`
-        );
-        const res = await fetch(`${PROXY_URL}${url}`);
-        if (!res.ok) {
-          console.error(`[CompareStocks] HTTP ${res.status} for ${sym}`);
-          return {
-            symbol: sym, name: sym, visible: true, data: [],
-            latestPrice: 0, change: 0, changePct: 0, loading: false,
-            error: `HTTP ${res.status}`,
-          };
-        }
-        const text = await res.text();
-        let data: any;
+        let points: PricePoint[];
         try {
-          data = JSON.parse(text);
-        } catch {
-          console.error(`[CompareStocks] Non-JSON response for ${sym}:`, text.slice(0, 200));
+          points = (await fetchDailyBars(sym, daysBack)).map((d) => ({ date: d.date, close: d.close }));
+        } catch (err) {
+          const reason = err instanceof Error ? err.message : String(err);
+          console.error(`[CompareStocks] ${reason} for ${sym}`);
           return {
             symbol: sym, name: sym, visible: true, data: [],
             latestPrice: 0, change: 0, changePct: 0, loading: false,
-            error: "Bad response",
+            error: reason,
           };
         }
-        if (!Array.isArray(data) || data.length === 0) {
-          return {
-            symbol: sym,
-            name: sym,
-            visible: true,
-            data: [],
-            latestPrice: 0,
-            change: 0,
-            changePct: 0,
-            loading: false,
-            error: "No data",
-          };
-        }
-        const points: PricePoint[] = data.map((d: any) => ({
-          date: d.date,
-          close: Number(d.close),
-        }));
         const first = points[0].close;
         const last = points[points.length - 1].close;
         return {

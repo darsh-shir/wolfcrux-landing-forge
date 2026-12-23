@@ -4,13 +4,16 @@ import { Badge } from "@/components/ui/badge";
 import { Scissors } from "lucide-react";
 import DataAge from "@/components/dashboard/DataAge";
 import { useVisibleInterval } from "@/hooks/useVisibleInterval";
+import { addDaysKey, nyDateKey } from "@/lib/marketDate";
 
-// TipRanks' old split snapshots (tr-cdn …/stock-splits/upcoming|historical/payload.json)
-// stopped updating on 2026-11-15. Their calendar page now calls
-//   https://www.tipranks.com/api/stocks/splits/?country=us&fromDate=…&toDate=…
+// TipRanks' split API (www.tipranks.com/api/stocks/splits/) now blocks our proxy
+// (403 / 525 since Dec 2026). StockAnalysis lists every US split up to today:
+//   https://stockanalysis.com/actions/splits/   (HTML table: date, symbol, company, type, ratio)
+// No source our proxy can reach lists future split dates any more, so the tab
+// shows today's and recent splits and says so plainly.
 const PROXY = "https://wolfcrux-market-proxy.pc-shiroiya25.workers.dev/?url=";
+const SOURCE = "https://stockanalysis.com/actions/splits/";
 const RECENT_DAYS = 14;
-const UPCOMING_DAYS = 120;
 
 interface SplitData {
   companyName: string;
@@ -27,25 +30,36 @@ interface StockSplitsProps {
   compact?: boolean;
 }
 
-const ymd = (d: Date) => d.toISOString().slice(0, 10);
-const addDays = (n: number) => {
-  const d = new Date();
-  d.setUTCDate(d.getUTCDate() + n);
-  return d;
+const MONTHS: Record<string, string> = {
+  Jan: "01", Feb: "02", Mar: "03", Apr: "04", May: "05", Jun: "06",
+  Jul: "07", Aug: "08", Sep: "09", Oct: "10", Nov: "11", Dec: "12",
+};
+/** "Dec 3, 2026" → "2026-12-03" */
+const parseDay = (t: string) => {
+  const m = t.trim().match(/^([A-Z][a-z]{2})\w*\s+(\d{1,2}),\s*(\d{4})$/);
+  return m && MONTHS[m[1]] ? `${m[3]}-${MONTHS[m[1]]}-${m[2].padStart(2, "0")}` : "";
 };
 
-const fetchRange = async (from: string, to: string): Promise<SplitData[]> => {
-  const target = `https://www.tipranks.com/api/stocks/splits/?country=us&fromDate=${from}&toDate=${to}&pageSize=200`;
-  const res = await fetch(`${PROXY}${encodeURIComponent(target)}`);
+const fetchSplitList = async (): Promise<SplitData[]> => {
+  const res = await fetch(`${PROXY}${encodeURIComponent(SOURCE)}`);
   if (!res.ok) throw new Error(`Splits request failed (${res.status})`);
-  const json = await res.json();
-  return (Array.isArray(json?.data) ? json.data : []).map((s: any) => ({
-    companyName: s.companyName || "",
-    ticker: s.ticker || "",
-    splitType: s.type === "Reverse" ? "reverse" : "forward",
-    splitRatio: s.splitRatioText || "",
-    exDate: String(s.effectiveDate || "").slice(0, 10),
-  }));
+  const doc = new DOMParser().parseFromString(await res.text(), "text/html");
+  const rows = Array.from(doc.querySelectorAll("table tbody tr"));
+  if (!rows.length) throw new Error("Splits page had no table");
+  return rows
+    .map((tr): SplitData | null => {
+      const td = Array.from(tr.querySelectorAll("td")).map((c) => (c.textContent || "").trim());
+      const exDate = parseDay(td[0] || "");
+      if (!exDate || !td[1]) return null;
+      return {
+        exDate,
+        ticker: td[1],
+        companyName: td[2] || "",
+        splitType: /reverse/i.test(td[3] || "") ? "reverse" : "forward",
+        splitRatio: td[4] || "",
+      };
+    })
+    .filter((x): x is SplitData => !!x);
 };
 
 const formatDateShort = (day: string) =>
@@ -60,7 +74,7 @@ const formatDateShort = (day: string) =>
 
 const daysUntil = (day: string) => {
   const diff = Math.round(
-    (new Date(`${day}T00:00:00Z`).getTime() - new Date(`${ymd(new Date())}T00:00:00Z`).getTime()) / 86400000
+    (new Date(`${day}T00:00:00Z`).getTime() - new Date(`${nyDateKey()}T00:00:00Z`).getTime()) / 86400000
   );
   if (diff === 0) return "Today";
   if (diff === 1) return "Tomorrow";
@@ -113,11 +127,11 @@ const StockSplits = ({ limit, compact }: StockSplitsProps) => {
   const fetchSplits = useCallback(async () => {
     try {
       setLoading(true);
-      const today = ymd(new Date());
-      const [up, past] = await Promise.all([
-        fetchRange(today, ymd(addDays(UPCOMING_DAYS))),
-        fetchRange(ymd(addDays(-RECENT_DAYS)), ymd(addDays(-1))),
-      ]);
+      const today = nyDateKey();
+      const from = addDaysKey(today, -RECENT_DAYS);
+      const all = await fetchSplitList();
+      const up = all.filter((x) => x.exDate >= today);
+      const past = all.filter((x) => x.exDate < today && x.exDate >= from);
       setUpcoming(up.sort((a, b) => a.exDate.localeCompare(b.exDate)));
       setRecent(past.sort((a, b) => b.exDate.localeCompare(a.exDate)));
       setUpdated(new Date());
@@ -172,13 +186,13 @@ const StockSplits = ({ limit, compact }: StockSplitsProps) => {
         {header(
           "// Stock Splits",
           <span className="text-[10px] font-mono text-muted-foreground tabular-nums">
-            {upcoming.length} UPCOMING
+            {upcoming.length} TODAY
           </span>
         )}
         <CardContent className="space-y-2">
           {upcoming.length === 0 && (
             <p className="text-[11px] font-mono text-muted-foreground">
-              No upcoming splits announced · showing the last {RECENT_DAYS} days
+              No splits today · showing the last {RECENT_DAYS} days
             </p>
           )}
           {rows.map((split, idx) => (
@@ -198,7 +212,7 @@ const StockSplits = ({ limit, compact }: StockSplitsProps) => {
     <div className="space-y-5">
       <Card className="bg-card border border-border/50 shadow-sm">
         {header(
-          "// Upcoming Stock Splits",
+          "// Stock Splits Today",
           <div className="flex items-center gap-3">
             {status}
             <span className="text-[10px] font-mono text-muted-foreground tabular-nums">{upcoming.length} TOTAL</span>
@@ -207,7 +221,7 @@ const StockSplits = ({ limit, compact }: StockSplitsProps) => {
         <CardContent>
           {upcoming.length === 0 ? (
             <p className="text-sm text-muted-foreground py-6">
-              No upcoming stock splits have been announced for the next {UPCOMING_DAYS} days.
+              No stock splits take effect today.
             </p>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
@@ -218,6 +232,11 @@ const StockSplits = ({ limit, compact }: StockSplitsProps) => {
           )}
         </CardContent>
       </Card>
+
+      <p className="text-[11px] font-mono text-muted-foreground px-1">
+        Future split dates aren't shown: TipRanks, the only source that listed them, now blocks our data proxy.
+        Source: StockAnalysis (US listings).
+      </p>
 
       <Card className="bg-card border border-border/50 shadow-sm">
         {header(

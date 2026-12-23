@@ -3,6 +3,7 @@ import { ExternalLink, Newspaper, Clock, Search, X } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { useEffect, useState } from "react";
+import { fetchFinvizNews } from "@/lib/finviz";
 
 interface MarketNewsProps {
   data: any;
@@ -13,6 +14,7 @@ interface MarketNewsProps {
 const MarketNews = ({ data, loading, externalSymbol }: MarketNewsProps) => {
   const [searchSymbol, setSearchSymbol] = useState("");
   const [stockNews, setStockNews] = useState<any>(null);
+  const [stockError, setStockError] = useState<string | null>(null);
   const [stockLoading, setStockLoading] = useState(false);
   const [activeSearch, setActiveSearch] = useState("");
 
@@ -23,13 +25,20 @@ const MarketNews = ({ data, loading, externalSymbol }: MarketNewsProps) => {
     setStockLoading(true);
     setActiveSearch(symbol);
     try {
-      const response = await fetch(
-        `https://wolfcrux-market-proxy.pc-shiroiya25.workers.dev/?url=https://www.perplexity.ai/rest/finance/news/${symbol}`
-      );
-      const d = await response.json();
-      setStockNews(d);
+      // Perplexity's news feed now blocks our proxy (403), so per-stock news comes from Finviz.
+      setStockError(null);
+      const items = await fetchFinvizNews(symbol);
+      setStockNews({
+        posts: items.map((n) => ({
+          headline: n.headline,
+          timeLabel: n.date,
+          sources: [{ name: n.source || "Source", url: n.url }],
+        })),
+      });
     } catch (error) {
       console.error("Error fetching stock news:", error);
+      setStockNews({ posts: [] });
+      setStockError(error instanceof Error ? error.message : String(error));
     } finally {
       setStockLoading(false);
     }
@@ -52,6 +61,7 @@ const MarketNews = ({ data, loading, externalSymbol }: MarketNewsProps) => {
   const clearSearch = () => {
     setSearchSymbol("");
     setStockNews(null);
+    setStockError(null);
     setActiveSearch("");
   };
 
@@ -70,6 +80,7 @@ const MarketNews = ({ data, loading, externalSymbol }: MarketNewsProps) => {
       const diffHours = Math.floor(diffMs / 3600000);
       const diffDays = Math.floor(diffMs / 86400000);
 
+      if (Number.isNaN(diffMs)) return "";
       if (diffMins < 1) return "Just now";
       if (diffMins < 60) return `${diffMins}m ago`;
       if (diffHours < 24) return `${diffHours}h ago`;
@@ -134,7 +145,13 @@ const MarketNews = ({ data, loading, externalSymbol }: MarketNewsProps) => {
         ) : (
           <div className="space-y-3">
             {posts.map((item: any, i: number) => {
-              const sources = item.sources || [];
+              // Market wire posts (TipRanks) use title/description/timeAgo/link;
+              // stock search results use headline/timeLabel/sources.
+              const headline = item.headline ?? item.title ?? "";
+              const text = item.text ?? item.description ?? "";
+              const when = item.timeLabel ?? item.timeAgo ?? formatTimeAgo(item.timestamp ?? item.date);
+              const sources =
+                item.sources || (item.link ? [{ name: item.author ? `TipRanks · ${item.author}` : "TipRanks", url: item.link }] : []);
               const seq = String(i + 1).padStart(2, "0");
 
               return (
@@ -152,17 +169,15 @@ const MarketNews = ({ data, loading, externalSymbol }: MarketNewsProps) => {
                     </span>
                     <div className="flex items-center gap-1 font-mono text-[10px] tracking-wider text-muted-foreground">
                       <Clock className="w-3 h-3" />
-                      <span>{formatTimeAgo(item.timestamp)}</span>
+                      <span>{when}</span>
                     </div>
                   </div>
 
                   <h3 className="text-base font-semibold text-foreground leading-snug">
-                    {item.headline}
+                    {headline}
                   </h3>
 
-                  <p className="text-sm text-muted-foreground mt-2 leading-relaxed">
-                    {item.text}
-                  </p>
+                  {text && <p className="text-sm text-muted-foreground mt-2 leading-relaxed">{text}</p>}
 
                   {sources.length > 0 && (
                     <div className="mt-4 pt-3 border-t border-border/50 space-y-2">
@@ -203,7 +218,11 @@ const MarketNews = ({ data, loading, externalSymbol }: MarketNewsProps) => {
 
             {posts.length === 0 && (
               <p className="text-sm font-mono text-muted-foreground text-center py-8 uppercase tracking-wider">
-                {activeSearch ? `// No data for ${activeSearch}` : "// No wire updates"}
+                {stockError
+                  ? `// Couldn't load news for ${activeSearch}: ${stockError}`
+                  : activeSearch
+                  ? `// No data for ${activeSearch}`
+                  : "// No wire updates"}
               </p>
             )}
           </div>

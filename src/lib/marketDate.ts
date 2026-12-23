@@ -32,3 +32,29 @@ export const nextWeekdayKey = (key: string) => {
   while ([0, 6].includes(weekdayOfKey(k))) k = addDaysKey(k, 1);
   return k;
 };
+
+const NY_WALL = new Intl.DateTimeFormat("en-US", {
+  timeZone: "America/New_York",
+  hourCycle: "h23",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+});
+
+/** New York wall-clock time of an instant, read back as if it were UTC (ms). */
+const nyWallMs = (ms: number) => {
+  const p = Object.fromEntries(NY_WALL.formatToParts(new Date(ms)).map((x) => [x.type, x.value]));
+  return Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour % 24, +p.minute, +p.second);
+};
+
+/** "YYYY-MM-DDTHH:MM[:SS]" in New York time → ISO time in UTC. Handles EST/EDT. */
+export const nyToUtcIso = (local: string) => {
+  const guess = Date.parse(`${local.length === 16 ? `${local}:00` : local.slice(0, 19)}Z`);
+  if (!Number.isFinite(guess)) return "";
+  let ms = guess + (guess - nyWallMs(guess));
+  ms = guess + (ms - nyWallMs(ms)); // second pass settles DST-change days
+  return new Date(ms).toISOString();
+};

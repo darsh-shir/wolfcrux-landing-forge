@@ -9,6 +9,8 @@ import DataAge from "@/components/dashboard/DataAge";
 interface EconomicOverviewProps {
   data: EconomicEvent[];
   loading: boolean;
+  /** Set when the last load failed. */
+  error?: string | null;
   updatedAt?: Date | null;
 }
 
@@ -45,14 +47,14 @@ const formatTime = (iso: string) => {
   }
 };
 
-const EconomicOverview = ({ data, loading, updatedAt }: EconomicOverviewProps) => {
+const EconomicOverview = ({ data, loading, updatedAt, error }: EconomicOverviewProps) => {
   const today = nyDateKey();
   const us = data.filter((e) => e.country?.toLowerCase() === "us");
   // On days without events (weekends, holidays) show the next day that has some.
   const showDay =
-    us.some((e) => e.time?.slice(0, 10) === today)
+    us.some((e) => (e.time ? nyDateKey(new Date(e.time)) : "") === today)
       ? today
-      : us.map((e) => e.time?.slice(0, 10) || "").filter((d) => d > today).sort()[0] || today;
+      : us.map((e) => (e.time ? nyDateKey(new Date(e.time)) : "") || "").filter((d) => d > today).sort()[0] || today;
   const isToday = showDay === today;
   const dayLabel = isToday
     ? "Today"
@@ -63,7 +65,7 @@ const EconomicOverview = ({ data, loading, updatedAt }: EconomicOverviewProps) =
         timeZone: "UTC",
       });
   const todayEvents = us
-    .filter((e) => e.time?.slice(0, 10) === showDay)
+    .filter((e) => (e.time ? nyDateKey(new Date(e.time)) : "") === showDay)
     // most important first, then by time
     .sort((a, b) => b.impact - a.impact || a.time.localeCompare(b.time));
 
@@ -98,7 +100,11 @@ const EconomicOverview = ({ data, loading, updatedAt }: EconomicOverviewProps) =
           // Economic Events {isToday ? "Today" : `· Next: ${dayLabel}`}
         </CardTitle>
         <div className="flex items-center gap-3">
-          <DataAge at={updatedAt} staleAfterMinutes={120} />
+          {error ? (
+            <span className="text-[10px] font-mono text-amber-600">Couldn't refresh</span>
+          ) : (
+            <DataAge at={updatedAt} staleAfterMinutes={120} />
+          )}
           <span className="text-[10px] font-mono text-muted-foreground tabular-nums">
             {todayEvents.length} EVT
           </span>
@@ -108,7 +114,7 @@ const EconomicOverview = ({ data, loading, updatedAt }: EconomicOverviewProps) =
         <div className="space-y-2 max-h-[400px] overflow-y-auto pr-1">
           {todayEvents.length === 0 ? (
             <p className="text-sm text-muted-foreground text-center py-4">
-              No upcoming economic events found
+              {error && !data.length ? `Couldn't load the calendar: ${error}` : "No upcoming economic events found"}
             </p>
           ) : (
             todayEvents.slice(0, 6).map((item, i) => {

@@ -24,7 +24,6 @@ import MarketNews from "@/components/dashboard/MarketNews";
 import FinvizNews from "@/components/dashboard/FinvizNews";
 import FinvizScreener from "@/components/dashboard/FinvizScreener";
 import StockSplits from "@/components/dashboard/StockSplits";
-import MarketSentiment from "@/components/dashboard/MarketSentiment";
 import NewsOverview from "@/components/dashboard/NewsOverview";
 import Earnings from "@/components/dashboard/Earnings";
 import Peers from "@/components/dashboard/Peers";
@@ -74,11 +73,6 @@ interface MoverData {
 /** How long Market Movers stay cached before refetching. */
 const MOVERS_TTL_MS = 5 * 60_000;
 
-interface SentimentData {
-  sentiment: string;
-  market_status: string;
-  created: string;
-}
 
 
 /* ===================== COMPONENT ===================== */
@@ -94,8 +88,6 @@ const Dashboard = () => {
 
   const [newsPosts, setNewsPosts] = useState<any[]>([]);
 
-  const [sentiment, setSentiment] = useState<SentimentData | null>(null);
-  const [loadingSentiment, setLoadingSentiment] = useState(true);
 
   const [loadingIndices, setLoadingIndices] = useState(true);
   const [loadingSectors, setLoadingSectors] = useState(true);
@@ -111,38 +103,20 @@ const Dashboard = () => {
   const [economicEvents, setEconomicEvents] = useState<EconomicEvent[]>([]);
   const [economicLoading, setEconomicLoading] = useState(true);
   const [economicUpdated, setEconomicUpdated] = useState<Date | null>(null);
+  const [economicError, setEconomicError] = useState<string | null>(null);
   const fetchEconomicCalendar = async () => {
     try {
       setEconomicLoading(true);
       setEconomicEvents(await fetchEconomicEvents());
       setEconomicUpdated(new Date());
+      setEconomicError(null);
     } catch (e) {
       console.error("Economic calendar fetch failed", e);
+      setEconomicError(e instanceof Error ? e.message : String(e));
     } finally {
       setEconomicLoading(false);
     }
   };
-
-  /* ===================== FETCH SENTIMENT ===================== */
-  const fetchSentiment = useCallback(async () => {
-    try {
-      setLoadingSentiment(true);
-      const url = encodeURIComponent(
-        "https://www.perplexity.ai/rest/finance/market-sentiment/market?country=US"
-      );
-      const response = await fetch(`${PROXY_URL}${url}`);
-      const data = await response.json();
-      setSentiment({
-        sentiment: data?.sentiment || "",
-        market_status: data?.market_status || "",
-        created: data?.created || "",
-      });
-    } catch (e) {
-      console.error("Sentiment fetch failed", e);
-    } finally {
-      setLoadingSentiment(false);
-    }
-  }, []);
 
   /* ===================== FETCH INDICES ===================== */
   const INDEX_MAP: Record<string, string> = {
@@ -337,11 +311,9 @@ const Dashboard = () => {
    * timers pause while the tab is hidden and slow data refreshes less often. */
   useEffect(() => {
     fetchAll();
-    fetchSentiment();
     fetchEconomicCalendar();
-  }, [fetchAll, fetchSentiment]);
+  }, [fetchAll]);
   useVisibleInterval(fetchAll, 30_000);
-  useVisibleInterval(fetchSentiment, 60_000);
   useVisibleInterval(() => fetchEconomicCalendar(), 30 * 60_000);
 
   /* ===================== MOVERS — EVERY 5 MINUTES =====================
@@ -561,7 +533,7 @@ const Dashboard = () => {
                 />
               </div>
 
-              <EconomicOverview data={economicEvents} loading={economicLoading} updatedAt={economicUpdated} />
+              <EconomicOverview data={economicEvents} loading={economicLoading} updatedAt={economicUpdated} error={economicError} />
 
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 sm:gap-6">
                 <NewsOverview data={newsPosts} loading={loadingNews} />
@@ -603,7 +575,7 @@ const Dashboard = () => {
 
             {/* ================= ECONOMIC CALENDAR TAB ================= */}
             <TabsContent value="economic" className="mt-6 tab-anim">
-              <EconomicCalendar data={economicEvents} loading={economicLoading} updatedAt={economicUpdated} />
+              <EconomicCalendar data={economicEvents} loading={economicLoading} updatedAt={economicUpdated} error={economicError} />
             </TabsContent>
 
             {/* ================= PAIRS TAB ================= */}

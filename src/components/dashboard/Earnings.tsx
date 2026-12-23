@@ -3,7 +3,7 @@ import { nyDateKey, addDaysKey, nextWeekdayKey } from "@/lib/marketDate";
 import { formatIndian, fmtAmt } from "@/lib/utils";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Calendar, ChevronDown, ChevronUp, TrendingUp, TrendingDown, Loader2 } from "lucide-react";
-import { fetchPerplexityEarnings, fetchTipranksCalendar } from "@/lib/earnings";
+import { fetchEarningsDay, fetchEarningsCounts } from "@/lib/earnings";
 import { fetchTipranksSimilar } from "@/lib/tipranksPeers";
 import type { ExtendedHoursQuote } from "@/lib/tipranksQuote";
 import { useTerminal } from "@/components/dashboard/TerminalContext";
@@ -26,6 +26,7 @@ interface TipRanksStock {
     fiscalPeriod: number;
     fiscalYear: number;
     salesEstimate: number;
+    salesActual?: number | null;
     lowEstimateEps: number;
     highEstimateEps: number;
     reportedEPS: number | null;
@@ -145,6 +146,7 @@ const Earnings = () => {
   const [selectedDate, setSelectedDate] = useState<string>("");
   const [dayData, setDayData] = useState<TipRanksStock[]>([]);
   const [dayLoading, setDayLoading] = useState(false);
+  const [dayError, setDayError] = useState<string | null>(null);
   
   const [expandedSymbol, setExpandedSymbol] = useState<string | null>(null);
   const [peersCache, setPeersCache] = useState<Record<string, { loading: boolean; data: any[] }>>({});
@@ -162,7 +164,7 @@ const Earnings = () => {
     }
   }, [peersCache]);
 
-  // Build a 3-week window of dates and hydrate counts from TipRanks calendar.
+  // Build a 3-week window of dates and fill in how many companies report each day.
   const fetchCalendar = async () => {
     try {
       setLoading(true);
@@ -174,8 +176,7 @@ const Earnings = () => {
       setCalendarDays(days);
       setSelectedDate(todayStr);
 
-      // Fetch calendar counts (TipRanks returns ~120 days from the queried date).
-      const cal = await fetchTipranksCalendar(todayStr);
+      const cal = await fetchEarningsCounts(days.map((d) => d.date));
       const map = new Map(cal.map((c) => [c.date, c]));
       setCalendarDays((prev) =>
         prev.map((d) =>
@@ -195,11 +196,12 @@ const Earnings = () => {
     }
   };
 
-  // Fetch specific date's detailed data via Perplexity
+  // Companies reporting on one date
   const fetchDateData = async (date: string) => {
     try {
       setDayLoading(true);
-      const rows = await fetchPerplexityEarnings(date);
+      setDayError(null);
+      const rows = await fetchEarningsDay(date);
       setDayData(rows as unknown as TipRanksStock[]);
       // Update count for that day on the strip
       setCalendarDays((prev) =>
@@ -207,6 +209,7 @@ const Earnings = () => {
       );
     } catch (e) {
       console.error("Earnings date fetch failed", e);
+      setDayError(e instanceof Error ? e.message : String(e));
       setDayData([]);
     } finally {
       setDayLoading(false);
@@ -294,7 +297,6 @@ const Earnings = () => {
   const renderStock = (s: TipRanksStock, idx: number, keyPrefix = "") => {
     const key = `${keyPrefix}${s.ticker}-${idx}`;
     const isExpanded = expandedSymbol === key;
-    const consensus = s.analystRatings?.consensus;
     const earning = s.earning;
     const isPositive = (s.change?.percent ?? 0) >= 0;
     const stripe = isPositive ? "bg-emerald-500/70" : "bg-red-500/70";
@@ -359,7 +361,8 @@ const Earnings = () => {
           <div className="flex items-center gap-3">
             <div className="text-right text-xs font-mono">
               <div className="text-muted-foreground tracking-wider">
-                Q{earning?.fiscalPeriod}'{String(earning?.fiscalYear).slice(2)} · {formatMarketCap(s.marketCap)}
+                {earning?.fiscalPeriod ? `Q${earning.fiscalPeriod}'${String(earning.fiscalYear).slice(2)} · ` : ""}
+                {formatMarketCap(s.marketCap)}
               </div>
               {s.price > 0 && (
                 <div className="flex items-center justify-end gap-2 mt-0.5">
@@ -385,14 +388,18 @@ const Earnings = () => {
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 py-3 text-xs">
               <div>
                 <p className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground">// EPS Est</p>
-                <p className="font-mono font-semibold tabular-nums">${fmtAmt(earning?.value, 2)}</p>
-                <p className="font-mono text-[10px] text-muted-foreground tabular-nums">
-                  ${fmtAmt(earning?.lowEstimateEps, 2)} – ${fmtAmt(earning?.highEstimateEps, 2)}
-                </p>
+                <p className="font-mono font-semibold tabular-nums">{earning?.value ? `$${fmtAmt(earning.value, 2)}` : "—"}</p>
+                {earning?.lowEstimateEps || earning?.highEstimateEps ? (
+                  <p className="font-mono text-[10px] text-muted-foreground tabular-nums">
+                    ${fmtAmt(earning?.lowEstimateEps, 2)} – ${fmtAmt(earning?.highEstimateEps, 2)}
+                  </p>
+                ) : null}
               </div>
               <div>
-                <p className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground">// LY EPS</p>
-                <p className="font-mono font-semibold tabular-nums">${fmtAmt(earning?.lastYearValue, 2)}</p>
+                <p className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground">// Reported EPS</p>
+                <p className="font-mono font-semibold tabular-nums">
+                  {earning?.reportedEPS !== null && earning?.reportedEPS !== undefined ? `$${fmtAmt(earning.reportedEPS, 2)}` : "Not yet"}
+                </p>
                 {earning?.value && earning?.lastYearValue ? (
                   <p className={`font-mono text-[10px] tabular-nums ${earning.value > earning.lastYearValue ? "text-emerald-600" : "text-red-500"}`}>
                     {earning.value > earning.lastYearValue ? "↑" : "↓"}{" "}
@@ -401,12 +408,15 @@ const Earnings = () => {
                 ) : null}
               </div>
               <div>
-                <p className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground">// Revenue</p>
-                <p className="font-mono font-semibold tabular-nums">{formatSalesEstimate(earning?.salesEstimate || 0)}</p>
+                <p className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground">// Revenue est</p>
+                <p className="font-mono font-semibold tabular-nums">{earning?.salesEstimate ? formatSalesEstimate(earning.salesEstimate) : "—"}</p>
+                {earning?.salesActual ? (
+                  <p className="font-mono text-[10px] text-muted-foreground tabular-nums">Actual {formatSalesEstimate(earning.salesActual)}</p>
+                ) : null}
               </div>
               <div>
-                <p className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground">// Smart</p>
-                <p className="font-mono font-semibold tabular-nums">{s.smartScore?.value || "—"}/10</p>
+                <p className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground">// Industry</p>
+                <p className="font-mono font-semibold">{s.sector || "—"}</p>
               </div>
             </div>
 
@@ -602,7 +612,11 @@ const Earnings = () => {
 
             {filteredStocks.length === 0 && (
               <p className="text-center font-mono text-xs uppercase tracking-wider text-muted-foreground py-8">
-                {sortedStocks.length === 0 ? "// No earnings scheduled" : "// No earnings match these filters"}
+                {dayError
+                  ? `// Couldn't load earnings: ${dayError}`
+                  : sortedStocks.length === 0
+                  ? "// No earnings scheduled"
+                  : "// No earnings match these filters"}
               </p>
             )}
           </>

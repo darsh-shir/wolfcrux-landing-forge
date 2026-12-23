@@ -10,6 +10,7 @@
  * up. We measure, from history, how reliably that has happened for each pair.
  */
 import { nyDateKey } from "@/lib/marketDate";
+import { fetchDailyBars, type DailyBar } from "@/lib/yahooHistory";
 import { supabase } from "@/integrations/supabase/client";
 import { normalizeTipranksQuotes, type NormalizedQuote } from "@/lib/tipranksQuote";
 
@@ -87,26 +88,26 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** Download completed daily bars from the provider (today's unfinished session is dropped). */
 const downloadHistory = async (sym: string): Promise<Bar[]> => {
-  const url = encodeURIComponent(
-    `https://www.tipranks.com/api/stocks/getHistoricalPriceExtended?daysBack=${HISTORY_DAYS}&name=${sym}`,
-  );
-  let res: Response | null = null;
-  // Back off politely when the provider says "too many requests".
-  for (let attempt = 0; attempt < 4; attempt++) {
-    res = await fetch(`${PROXY_URL}${url}`);
-    if (res.status !== 429 && res.status < 500) break;
-    await sleep(2000 * 2 ** attempt);
+  let data: DailyBar[] = [];
+  // Back off politely when the provider says "too many requests" or hiccups.
+  for (let attempt = 0; ; attempt++) {
+    try {
+      data = await fetchDailyBars(sym, HISTORY_DAYS);
+      break;
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      const retry = /HTTP (429|5\d\d)/.test(msg);
+      if (!retry || attempt >= 3) throw e;
+      await sleep(2000 * 2 ** attempt);
+    }
   }
-  if (!res || !res.ok) throw new Error(`HTTP ${res?.status ?? "?"}`);
-  const data = await res.json();
-  if (!Array.isArray(data)) throw new Error("No data");
   const today = nyDateKey();
   const bars: Bar[] = [];
   for (const r of data) {
-    const d = String(r?.date ?? "").slice(0, 10);
-    const o = Number(r?.open);
-    const c = Number(r?.close);
-    const pc = Number(r?.previousClose);
+    const d = r.date;
+    const o = r.open;
+    const c = r.close;
+    const pc = r.previousClose;
     if (!d || d >= today || !(o > 0) || !(c > 0) || !(pc > 0)) continue;
     bars.push({ d, o, c, pc });
   }

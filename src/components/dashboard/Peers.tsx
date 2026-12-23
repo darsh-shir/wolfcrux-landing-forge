@@ -383,7 +383,7 @@ const Peers = () => {
 
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-sm">
                   {[
-                    { label: "Open", value: `$${fmtAmt(quote.open, 2)}` },
+                    { label: "Open", value: quote.open ? `$${fmtAmt(quote.open, 2)}` : "—" },
                     { label: "Prev Close", value: `$${fmtAmt(quote.previousClose, 2)}` },
                     { label: "Day Range", value: `$${fmtAmt(quote.dayLow, 2)} – $${fmtAmt(quote.dayHigh, 2)}` },
                     { label: "52W Range", value: `$${fmtAmt(quote.yearLow, 2)} – $${fmtAmt(quote.yearHigh, 2)}` },

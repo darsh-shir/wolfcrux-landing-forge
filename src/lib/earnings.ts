@@ -1,21 +1,18 @@
-// TipRanks earnings adapter.
+// Earnings calendar adapter (Finviz).
 //
-// TipRanks retired the old page feed
-//   https://www.tipranks.com/calendars/earnings/YYYY-MM-DD/payload.json   (now 404)
-// Their earnings page now loads two JSON APIs instead, which we call through
-// the Cloudflare proxy (TipRanks sends no CORS headers for other sites):
-//   • /api/earnings/getCalendar/                       → company count per day
-//   • /api/earnings/getByDate/?name=YYYY-MM-DD&country=us → companies reporting that day
-// The day list has no live price, so prices come from the same GetQuotes
-// endpoint the ticker watchlist uses.
-//
-// Rows are returned in the same shape the Earnings UI already expects.
+// TipRanks' earnings APIs (/api/earnings/getByDate, /api/earnings/getCalendar)
+// now block our proxy (403 / 525 since Dec 2026). Finviz's calendar page loads
+//   https://finviz.com/api/calendar/earnings?dateFrom=YYYY-MM-DD&dateTo=YYYY-MM-DD&page=N
+// which returns one day (dateFrom) in pages of 50, US companies only, times in
+// New York time. Prices come from the TipRanks GetQuotes endpoint, which still
+// works. Rows keep the shape the Earnings UI already expects; fields Finviz
+// doesn't have (analyst ratings, Smart Score, fiscal quarter, EPS range) are 0.
 
 import { normalizeTipranksQuotes, type ExtendedHoursQuote } from "@/lib/tipranksQuote";
 
 const PROXY = "https://wolfcrux-market-proxy.pc-shiroiya25.workers.dev/?url=";
-const TR_API = "https://www.tipranks.com/api";
 const QUOTES_API = "https://marketsv3.tipranks.com/api/quotes/GetQuotes?app_name=tr&v=2&tickers=";
+const MAX_PAGES = 12; // 600 companies; the busiest days have ~400
 
 export interface NormalizedEarning {
   ticker: string;
@@ -34,6 +31,7 @@ export interface NormalizedEarning {
     fiscalPeriod: number;
     fiscalYear: number;
     salesEstimate: number;
+    salesActual?: number | null;
     lowEstimateEps: number;
     highEstimateEps: number;
     reportedEPS: number | null;
@@ -57,71 +55,57 @@ export interface EarningsCalendarDay {
   topFollowedTickers: string[];
 }
 
-// TipRanks numeric codes, taken from the tables in TipRanks' own web app.
-const TIME_OF_DAY: Record<number, string> = { 1: "AfterHours", 2: "PreMarket" }; // 3 = during market, 4 = unknown → "Other"
-const SECTORS: Record<number, string> = {
-  17343: "Basic Materials",
-  17344: "Conglomerates",
-  17346: "Financial",
-  17347: "Healthcare",
-  17348: "Industrials",
-  17349: "Technology",
-  17350: "Services",
-  17351: "Utilities",
-  18555: "Energy",
-  18731: "Consumer Goods",
-  20301: "Consumer Cyclical",
-  20703: "Communication Services",
-  60463: "Real Estate",
-};
-
 const num = (v: unknown) => {
   const n = Number(v);
   return Number.isFinite(n) ? n : 0;
 };
+const numOrNull = (v: unknown) => (v === null || v === undefined || v === "" || !Number.isFinite(Number(v)) ? null : Number(v));
 
-const viaProxy = async (url: string) => {
+const viaProxy = async (url: string, what = "Earnings") => {
   const resp = await fetch(`${PROXY}${encodeURIComponent(url)}`);
-  if (!resp.ok) throw new Error(`TipRanks request failed (${resp.status}): ${url}`);
+  if (!resp.ok) throw new Error(`${what} request failed (${resp.status})`);
   return resp.json();
 };
 
+const pageUrl = (date: string, page: number) =>
+  `https://finviz.com/api/calendar/earnings?dateFrom=${date}&dateTo=${date}${page > 1 ? `&page=${page}` : ""}`;
+
+// Finviz uses 08:30 for before the open, 16:30 for after the close, and 12:00
+// when the time (often the date too) is only an estimate.
+const timeOfDay = (iso: string, estimate: boolean) => {
+  const hm = String(iso).slice(11, 16);
+  if (!hm || (estimate && hm === "12:00")) return "Other";
+  if (hm < "09:30") return "PreMarket";
+  if (hm >= "16:00") return "AfterHours";
+  return "Other";
+};
+
 const mapRow = (r: any): NormalizedEarning => {
-  const ratings = r?.ratingsAndPT || {};
-  const buy = num(ratings.numBuys);
-  const hold = num(ratings.numHolds);
-  const sell = num(ratings.numSells);
+  const estimate = !!r?.isEarningDateEstimate;
   return {
-    ticker: r?.ticker || "",
+    ticker: String(r?.ticker || ""),
     name: r?.company || r?.ticker || "",
-    sector: SECTORS[r?.sector] || "",
-    marketCap: num(r?.marketCap),
+    sector: r?.boxoverData?.industry || "",
+    marketCap: num(r?.marketCap) * 1e6, // Finviz sends millions
     price: 0, // filled in from live quotes below
     change: { percent: 0, amount: 0 },
     earning: {
-      isConfirm: !!r?.isConfirmed,
-      reportOnTimeOfDay: TIME_OF_DAY[r?.timeOfDay] || "Other",
-      value: num(r?.eps),
-      lastYearValue: num(r?.lastEps),
-      fiscalPeriod: num(r?.fiscalPeriod),
-      fiscalYear: num(r?.fiscalYear),
-      // The API reports sales in millions; the UI formats whole dollars.
-      salesEstimate: num(r?.salesEstimate) * 1e6,
-      lowEstimateEps: num(r?.lowEstimate),
-      highEstimateEps: num(r?.highEstimate),
-      reportedEPS: r?.reportedEPS ?? null,
+      isConfirm: !estimate,
+      reportOnTimeOfDay: timeOfDay(r?.earningsDate, estimate),
+      value: num(r?.epsEstimate),
+      lastYearValue: 0,
+      fiscalPeriod: 0,
+      fiscalYear: 0,
+      salesEstimate: num(r?.salesEstimate) * 1e6, // millions → dollars
+      salesActual: numOrNull(r?.salesActual) === null ? null : num(r?.salesActual) * 1e6,
+      lowEstimateEps: 0,
+      highEstimateEps: 0,
+      reportedEPS: numOrNull(r?.epsActual),
     },
     analystRatings: {
-      consensus: {
-        id: "",
-        buy,
-        sell,
-        hold,
-        total: buy + hold + sell,
-        priceTarget: { value: num(ratings.priceTarget) },
-      },
+      consensus: { id: "", buy: 0, sell: 0, hold: 0, total: 0, priceTarget: { value: 0 } },
     },
-    smartScore: { value: num(r?.smartScore) },
+    smartScore: { value: 0 },
   };
 };
 
@@ -132,7 +116,7 @@ const addQuotes = async (rows: NormalizedEarning[]) => {
   for (let i = 0; i < tickers.length; i += 50) chunks.push(tickers.slice(i, i + 50));
 
   const results = await Promise.allSettled(
-    chunks.map((c) => viaProxy(QUOTES_API + c.map(encodeURIComponent).join("%2C")))
+    chunks.map((c) => viaProxy(QUOTES_API + c.map(encodeURIComponent).join("%2C"), "Quotes"))
   );
   const quotes = new Map(
     results
@@ -151,47 +135,83 @@ const addQuotes = async (rows: NormalizedEarning[]) => {
   return rows;
 };
 
-/** Companies reporting on `date` (YYYY-MM-DD). Name kept for existing callers. */
+/** Every company reporting on `date` (all pages), raw Finviz rows. Throws on failure. */
+const fetchDayRaw = async (date: string): Promise<any[]> => {
+  const first = await viaProxy(pageUrl(date, 1));
+  if (!first || !Array.isArray(first.items)) throw new Error("Earnings calendar sent an unexpected answer");
+  const pages = Math.min(MAX_PAGES, num(first.totalPages) || 1);
+  setCount(date, num(first.totalItemsCount) || first.items.length);
+  if (pages <= 1) return first.items;
+  const rest = await Promise.all(
+    Array.from({ length: pages - 1 }, (_, i) => viaProxy(pageUrl(date, i + 2)).then((j) => j?.items || []))
+  );
+  return [first.items, ...rest].flat();
+};
+
+/** Companies reporting on `date` (YYYY-MM-DD), with live prices. Throws on failure. */
+export const fetchEarningsDay = async (date: string): Promise<NormalizedEarning[]> => {
+  const rows = (await fetchDayRaw(date)).map(mapRow).filter((r) => r.ticker);
+  return addQuotes(rows);
+};
+
+/** Old name kept for existing callers: like fetchEarningsDay, but returns [] on failure. */
 export const fetchPerplexityEarnings = async (date: string): Promise<NormalizedEarning[]> => {
   try {
-    const json = await viaProxy(`${TR_API}/earnings/getByDate/?name=${date}&country=us`);
-    const rows = (Array.isArray(json) ? json : []).map(mapRow);
-    return await addQuotes(rows);
+    return await fetchEarningsDay(date);
   } catch (e) {
-    console.error("TipRanks earnings fetch failed", e);
+    console.error("Earnings fetch failed", e);
     return [];
   }
 };
 
-/** Just the tickers reporting on `date` (one request, no quotes). */
+/** Just the tickers reporting on `date` (no quotes). */
 export const fetchEarningsTickers = async (date: string): Promise<string[]> => {
   try {
-    const json = await viaProxy(`${TR_API}/earnings/getByDate/?name=${date}&country=us`);
-    return (Array.isArray(json) ? json : []).map((r: any) => String(r?.ticker || "")).filter(Boolean);
+    return (await fetchDayRaw(date)).map((r: any) => String(r?.ticker || "")).filter(Boolean);
   } catch {
     return [];
   }
 };
 
-// The calendar endpoint returns every day for roughly the next year at once,
-// so one request serves every date the UI asks about.
-let calendarCache: Promise<EarningsCalendarDay[]> | null = null;
-
-export const fetchTipranksCalendar = async (_date?: string): Promise<EarningsCalendarDay[]> => {
-  if (!calendarCache) {
-    calendarCache = viaProxy(`${TR_API}/earnings/getCalendar/`)
-      .then((json: any) =>
-        (Array.isArray(json) ? json : []).map((d: any) => ({
-          date: String(d?.date || "").split("T")[0],
-          count: num(d?.count),
-          topFollowedTickers: Array.isArray(d?.topFollowedTickers) ? d.topFollowedTickers : [],
-        }))
-      )
-      .catch((e) => {
-        calendarCache = null; // allow a retry next time
-        console.error("TipRanks calendar fetch failed", e);
-        return [];
-      });
+// Day counts for the date strip: one small request per day, kept for 6 hours
+// so reloading the page doesn't spend the proxy's daily request budget again.
+const COUNT_KEY = "wc_earnings_counts_v1";
+const COUNT_TTL = 6 * 60 * 60 * 1000;
+type CountCache = Record<string, { n: number; at: number }>;
+const readCounts = (): CountCache => {
+  try {
+    return JSON.parse(localStorage.getItem(COUNT_KEY) || "{}");
+  } catch {
+    return {};
   }
-  return calendarCache;
+};
+const setCount = (date: string, n: number) => {
+  try {
+    const c = readCounts();
+    c[date] = { n, at: Date.now() };
+    for (const k of Object.keys(c)) if (Date.now() - c[k].at > COUNT_TTL) delete c[k];
+    localStorage.setItem(COUNT_KEY, JSON.stringify(c));
+  } catch {
+    /* storage full or blocked: counts just aren't cached */
+  }
+};
+
+/** Number of companies reporting on each of `dates`. Days that fail are left out. */
+export const fetchEarningsCounts = async (dates: string[]): Promise<EarningsCalendarDay[]> => {
+  const cache = readCounts();
+  const out = await Promise.all(
+    dates.map(async (date): Promise<EarningsCalendarDay | null> => {
+      const hit = cache[date];
+      if (hit && Date.now() - hit.at < COUNT_TTL) return { date, count: hit.n, topFollowedTickers: [] };
+      try {
+        const j = await viaProxy(pageUrl(date, 1));
+        const n = num(j?.totalItemsCount);
+        setCount(date, n);
+        return { date, count: n, topFollowedTickers: [] };
+      } catch {
+        return null;
+      }
+    })
+  );
+  return out.filter((d): d is EarningsCalendarDay => !!d);
 };

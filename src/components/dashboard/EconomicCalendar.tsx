@@ -11,6 +11,8 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 interface EconomicCalendarProps {
   data: EconomicEvent[];
   loading: boolean;
+  /** Set when the last load failed. */
+  error?: string | null;
   updatedAt?: Date | null;
 }
 
@@ -90,7 +92,7 @@ const WeeklyStance = ({ events }: { events: EconomicEvent[] }) => {
   const eventsByDate = useMemo(() => {
     const map = new Map<string, EconomicEvent[]>();
     for (const e of events) {
-      const key = e.time?.slice(0, 10) || "";
+      const key = (e.time ? nyDateKey(new Date(e.time)) : "") || "";
       if (!map.has(key)) map.set(key, []);
       map.get(key)!.push(e);
     }
@@ -183,7 +185,7 @@ const WeeklyStance = ({ events }: { events: EconomicEvent[] }) => {
   );
 };
 
-const EconomicCalendar = ({ data, loading, updatedAt }: EconomicCalendarProps) => {
+const EconomicCalendar = ({ data, loading, updatedAt, error }: EconomicCalendarProps) => {
   const [impactFilter, setImpactFilter] = useState<string>("med-high");
   const [expandedId, setExpandedId] = useState<number | null>(null);
 
@@ -192,7 +194,7 @@ const EconomicCalendar = ({ data, loading, updatedAt }: EconomicCalendarProps) =
     const today = todayKey();
     return data.filter((e) => {
       if (e.country?.toLowerCase() !== "us") return false;
-      const dateKey = e.time?.slice(0, 10) || "";
+      const dateKey = (e.time ? nyDateKey(new Date(e.time)) : "") || "";
       return dateKey >= today;
     });
   }, [data]);
@@ -208,7 +210,7 @@ const EconomicCalendar = ({ data, loading, updatedAt }: EconomicCalendarProps) =
   const grouped = useMemo(() => {
     const map = new Map<string, EconomicEvent[]>();
     for (const e of filtered) {
-      const dateKey = e.time?.slice(0, 10) || "unknown";
+      const dateKey = (e.time ? nyDateKey(new Date(e.time)) : "") || "unknown";
       if (!map.has(dateKey)) map.set(dateKey, []);
       map.get(dateKey)!.push(e);
     }
@@ -253,7 +255,11 @@ const EconomicCalendar = ({ data, loading, updatedAt }: EconomicCalendarProps) =
               // Economic Calendar
             </CardTitle>
             <div className="flex items-center gap-2 flex-wrap">
-              <DataAge at={updatedAt} staleAfterMinutes={120} className="mr-2" />
+              {error ? (
+                <span className="mr-2 text-[10px] font-mono text-amber-600">Couldn't refresh</span>
+              ) : (
+                <DataAge at={updatedAt} staleAfterMinutes={120} className="mr-2" />
+              )}
               <Filter className="w-3.5 h-3.5 text-muted-foreground" />
               <Select value={impactFilter} onValueChange={setImpactFilter}>
                 <SelectTrigger className="w-[170px] h-8 text-xs font-mono uppercase tracking-wider">
@@ -273,7 +279,7 @@ const EconomicCalendar = ({ data, loading, updatedAt }: EconomicCalendarProps) =
         <CardContent>
           {grouped.length === 0 ? (
             <p className="text-xs font-mono uppercase tracking-wider text-muted-foreground text-center py-8">
-              // No events match filter
+              {error && !data.length ? `// Couldn't load the calendar: ${error}` : "// No events match filter"}
             </p>
           ) : (
             <div className="space-y-5">
